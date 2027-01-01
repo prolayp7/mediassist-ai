@@ -5,6 +5,7 @@ import asyncio
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 
 from app.core.config import settings
+from app.schemas.chunking import ChunkingResult
 from app.schemas.extraction import ExtractionResult
 from app.schemas.normalization import NormalizationResult
 from app.security.internal_auth import (
@@ -21,11 +22,14 @@ from app.services.extraction.exceptions import (
 from app.services.extraction.extraction_service import ExtractionService
 from app.services.normalization.exceptions import NormalizationError
 from app.services.normalization.normalization_service import NormalizationService
+from app.services.chunking.chunking_service import ChunkingService
+from app.services.chunking.exceptions import ChunkingError
 
 
 router = APIRouter(prefix="/internal/v1")
 extraction_service = ExtractionService(settings)
 normalization_service = NormalizationService(settings)
+chunking_service = ChunkingService(settings)
 
 
 @router.post("/auth-check")
@@ -102,6 +106,49 @@ async def extract_document(
     except EncryptedPdfError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": exc.code,
+                "message": exc.safe_message,
+            },
+        ) from exc
+
+
+@router.post(
+    "/chunking",
+    response_model=ChunkingResult,
+)
+async def chunk_document(
+    normalized: NormalizationResult,
+    identity: AuthenticatedInternalContext = Depends(
+        require_internal_scope("knowledge:file:read")
+    ),
+) -> ChunkingResult:
+    del identity
+
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                chunking_service.chunk,
+                normalized,
+            ),
+            timeout=settings.extraction_processing_timeout_seconds,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "PROCESSING_TIMEOUT",
+                "message": "The chunking operation timed out.",
+            },
+        ) from exc
+    except ChunkingError as exc:
+        status_code = (
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
+            if exc.code == "CHUNK_LIMIT_EXCEEDED"
+            else status.HTTP_422_UNPROCESSABLE_ENTITY
+        )
+        raise HTTPException(
+            status_code=status_code,
             detail={
                 "code": exc.code,
                 "message": exc.safe_message,

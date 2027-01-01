@@ -29,6 +29,24 @@ class Settings(BaseSettings):
     normalization_max_characters: int = Field(default=2_000_000, gt=0)
     normalization_max_blocks: int = Field(default=100_000, gt=0)
     normalization_unicode_form: str = "NFC"
+    chunk_target_tokens: int = Field(default=500, gt=0)
+    chunk_max_tokens: int = Field(default=700, gt=0)
+    chunk_overlap_tokens: int = Field(default=75, ge=0)
+    chunk_max_input_tokens: int = Field(default=2_000_000, gt=0)
+    chunk_max_chunks: int = Field(default=100_000, gt=0)
+    chunk_tokenizer_name: str = "fallback-whitespace-v1"
+    chunk_tokenizer_version: str = "1"
+    chunk_use_embedding_tokenizer: bool = False
+
+    def validate_chunking_configuration(self) -> None:
+        if self.chunk_target_tokens > self.chunk_max_tokens:
+            raise ValueError(
+                "Target chunk tokens cannot exceed maximum chunk tokens."
+            )
+        if self.chunk_overlap_tokens >= self.chunk_max_tokens:
+            raise ValueError(
+                "Overlap tokens cannot exceed or equal maximum chunk tokens."
+            )
 
     rag_internal_auth_issuer: str = ""
     rag_internal_auth_audience: str = ""
