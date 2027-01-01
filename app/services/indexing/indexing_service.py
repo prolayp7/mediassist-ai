@@ -33,8 +33,16 @@ class VectorIndexingService:
         self,
         request: VectorIndexRequest,
         embedding_run: EmbeddingRunResult,
+        authorized_collection_name: str | None = None,
     ) -> VectorIndexResult:
         started = time.monotonic()
+
+        if (
+            authorized_collection_name is not None
+            and request.collection_name
+            != authorized_collection_name
+        ):
+            raise IndexingConfigurationError()
 
         self._validate_request(request, embedding_run)
         collection_config = QdrantCollectionConfig(

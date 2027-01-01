@@ -18,12 +18,14 @@ ALLOWED_SCOPES = {
     "knowledge:query:staff",
     "knowledge:ingest:status",
     "knowledge:file:read",
+    "knowledge:generation:verify",
 }
 OPERATION_AUDIENCES = {
     "knowledge:query": "mediassist-ai-rag-query",
     "knowledge:query:staff": "mediassist-ai-rag-query",
     "knowledge:ingest:status": "mediassist-ai-rag-status",
     "knowledge:file:read": "mediassist-ai-rag-file",
+    "knowledge:generation:verify": "mediassist-ai-rag-generation",
 }
 ALLOWED_OPTIONAL_CLAIMS = {
     "job_id",
@@ -304,6 +306,37 @@ class Ed25519InternalAuthenticator:
                 or context["expected_length"] <= 0
             ):
                 raise ValueError("Invalid file identity.")
+
+        if "knowledge:generation:verify" in scope:
+            required_context = {
+                "organization_id",
+                "generation_id",
+                "collection_name",
+                "document_id",
+                "document_version_id",
+                "operation_id",
+                "correlation_id",
+                "embedding_config_fingerprint",
+                "chunking_config_fingerprint",
+                "vector_config_fingerprint",
+            }
+            if not required_context.issubset(context or {}):
+                raise ValueError("Incomplete generation authorization context.")
+
+            for field in [
+                "organization_id",
+                "generation_id",
+                "collection_name",
+                "document_id",
+                "document_version_id",
+                "operation_id",
+                "correlation_id",
+                "embedding_config_fingerprint",
+                "chunking_config_fingerprint",
+                "vector_config_fingerprint",
+            ]:
+                if not isinstance(context[field], str) or not context[field]:
+                    raise ValueError("Invalid generation authorization context.")
 
 
 authenticator = Ed25519InternalAuthenticator(settings)

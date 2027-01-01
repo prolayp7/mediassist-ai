@@ -43,6 +43,19 @@ class MediAssistQdrantClient:
         except Exception as exc:
             raise QdrantConnectionError() from exc
 
+    def require_authorized_collection(
+        self,
+        authorized_collection_name: str,
+        requested_collection_name: str,
+    ) -> str:
+        if (
+            requested_collection_name
+            != authorized_collection_name
+        ):
+            raise QdrantConfigurationError()
+
+        return authorized_collection_name
+
     def get_collection_config(
         self,
         collection_name: str,
