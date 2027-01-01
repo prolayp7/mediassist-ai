@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, s
 from app.core.config import settings
 from app.schemas.chunking import ChunkingResult
 from app.schemas.extraction import ExtractionResult
+from app.schemas.ingestion import IngestionRequest, IngestionResult
 from app.schemas.normalization import NormalizationResult
 from app.security.internal_auth import (
     AuthenticatedInternalContext,
@@ -24,12 +25,20 @@ from app.services.normalization.exceptions import NormalizationError
 from app.services.normalization.normalization_service import NormalizationService
 from app.services.chunking.chunking_service import ChunkingService
 from app.services.chunking.exceptions import ChunkingError
+from app.services.ingestion.exceptions import IngestionError
+from app.services.ingestion.ingestion_service import IngestionService
 
 
 router = APIRouter(prefix="/internal/v1")
 extraction_service = ExtractionService(settings)
 normalization_service = NormalizationService(settings)
 chunking_service = ChunkingService(settings)
+ingestion_service = IngestionService(
+    settings,
+    extraction_service,
+    normalization_service,
+    chunking_service,
+)
 
 
 @router.post("/auth-check")
@@ -106,6 +115,79 @@ async def extract_document(
     except EncryptedPdfError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": exc.code,
+                "message": exc.safe_message,
+            },
+        ) from exc
+
+
+@router.post(
+    "/ingestion",
+    response_model=IngestionResult,
+)
+async def ingest_document(
+    request: IngestionRequest,
+    file: UploadFile = File(...),
+    identity: AuthenticatedInternalContext = Depends(
+        require_internal_scope("knowledge:file:read")
+    ),
+) -> IngestionResult:
+    del identity
+
+    try:
+        content = await file.read(
+            settings.extraction_max_file_size_bytes + 1
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "INVALID_DOCUMENT",
+                "message": "The document could not be read.",
+            },
+        ) from exc
+    finally:
+        await file.close()
+
+    if len(content) > settings.extraction_max_file_size_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail={
+                "code": "INPUT_TOO_LARGE",
+                "message": "The document exceeds the configured extraction limit.",
+            },
+        )
+
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                ingestion_service.process,
+                document_id=request.document_id,
+                document_version_id=request.document_version_id,
+                document_format=request.document_format,
+                content=content,
+                pipeline_version=request.pipeline_version,
+                processing_configuration=request.processing_configuration,
+            ),
+            timeout=settings.extraction_processing_timeout_seconds,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "PROCESSING_TIMEOUT",
+                "message": "The document processing timed out.",
+            },
+        ) from exc
+    except IngestionError as exc:
+        status_code = (
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
+            if exc.code == "CHUNK_LIMIT_EXCEEDED"
+            else status.HTTP_422_UNPROCESSABLE_ENTITY
+        )
+        raise HTTPException(
+            status_code=status_code,
             detail={
                 "code": exc.code,
                 "message": exc.safe_message,
