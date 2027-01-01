@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     extraction_allowed_text_encodings: list[str] = Field(
         default_factory=lambda: ["UTF-8", "UTF-16", "UTF-32"]
     )
+    normalization_max_characters: int = Field(default=2_000_000, gt=0)
+    normalization_max_blocks: int = Field(default=100_000, gt=0)
+    normalization_unicode_form: str = "NFC"
 
     rag_internal_auth_issuer: str = ""
     rag_internal_auth_audience: str = ""

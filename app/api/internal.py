@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, s
 
 from app.core.config import settings
 from app.schemas.extraction import ExtractionResult
+from app.schemas.normalization import NormalizationResult
 from app.security.internal_auth import (
     AuthenticatedInternalContext,
     require_internal_scope,
@@ -18,10 +19,13 @@ from app.services.extraction.exceptions import (
     ExtractionError,
 )
 from app.services.extraction.extraction_service import ExtractionService
+from app.services.normalization.exceptions import NormalizationError
+from app.services.normalization.normalization_service import NormalizationService
 
 
 router = APIRouter(prefix="/internal/v1")
 extraction_service = ExtractionService(settings)
+normalization_service = NormalizationService(settings)
 
 
 @router.post("/auth-check")
@@ -126,5 +130,48 @@ async def extract_document(
             detail={
                 "code": "INVALID_DOCUMENT",
                 "message": "The document identifiers are invalid.",
+            },
+        ) from exc
+
+
+@router.post(
+    "/normalization",
+    response_model=NormalizationResult,
+)
+async def normalize_document(
+    extraction: ExtractionResult,
+    identity: AuthenticatedInternalContext = Depends(
+        require_internal_scope("knowledge:file:read")
+    ),
+) -> NormalizationResult:
+    del identity
+
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                normalization_service.normalize,
+                extraction,
+            ),
+            timeout=settings.extraction_processing_timeout_seconds,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "PROCESSING_TIMEOUT",
+                "message": "The normalization timed out.",
+            },
+        ) from exc
+    except NormalizationError as exc:
+        status_code = (
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
+            if exc.code == "NORMALIZATION_LIMIT_EXCEEDED"
+            else status.HTTP_422_UNPROCESSABLE_ENTITY
+        )
+        raise HTTPException(
+            status_code=status_code,
+            detail={
+                "code": exc.code,
+                "message": exc.safe_message,
             },
         ) from exc
