@@ -38,3 +38,34 @@ class EmbeddingBatchResult(BaseModel):
     embeddings: list[EmbeddingResult]
     processing_duration_ms: int
     warnings: list[str] = Field(default_factory=list)
+
+
+class ValidatedEmbeddingPair(BaseModel):
+    chunk_id: str
+    chunk_sequence: int
+    document_id: str
+    document_version_id: str
+    vector: list[float]
+    model_identifier: str
+    embedding_dimensions: int
+    task_type: str
+    configuration_fingerprint: str
+
+
+class EmbeddingRunResult(BaseModel):
+    document_id: str
+    document_version_id: str
+    embedding_run_id: str
+    provider: str
+    model_identifier: str
+    embedding_dimensions: int
+    task_type: str
+    configuration_fingerprint: str
+    total_chunks: int
+    successful_batch_count: int
+    total_token_count: int
+    embedding_count: int
+    processing_duration_ms: int
+    warnings: list[str] = Field(default_factory=list)
+    completion_status: str
+    embeddings: list[ValidatedEmbeddingPair]

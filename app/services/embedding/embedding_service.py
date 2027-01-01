@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from app.schemas.chunking import ChunkingResult
-from app.schemas.embedding import EmbeddingBatchResult
+from app.schemas.embedding import EmbeddingBatchResult, EmbeddingRunResult
+from app.services.embedding.batch_pipeline import EmbeddingBatchPipeline
 from app.services.embedding.gemini_embedding_provider import (
     GeminiEmbeddingProvider,
 )
@@ -26,3 +27,13 @@ class EmbeddingService:
         return self.provider.embed_chunks(
             chunking_result.chunks
         )
+
+    def run_batch(
+        self,
+        chunking_result: ChunkingResult,
+        config,
+    ) -> EmbeddingRunResult:
+        return EmbeddingBatchPipeline(
+            config,
+            self.provider,
+        ).run(chunking_result)

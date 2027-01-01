@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     gemini_embedding_max_retries: int = Field(default=3, ge=0)
     gemini_embedding_retry_base_seconds: float = Field(default=1.0, gt=0)
     gemini_embedding_transmission_enabled: bool = False
+    embedding_batch_max_chunks: int = Field(default=100, gt=0)
+    embedding_batch_max_input_tokens: int = Field(default=8192, gt=0)
+    embedding_batch_max_single_chunk_tokens: int = Field(default=2048, gt=0)
+    embedding_batch_delay_seconds: float = Field(default=0.0, ge=0)
 
     @field_validator("gemini_embedding_dimensions")
     @classmethod
