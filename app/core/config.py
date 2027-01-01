@@ -53,6 +53,29 @@ class Settings(BaseSettings):
     embedding_batch_max_single_chunk_tokens: int = Field(default=2048, gt=0)
     embedding_batch_delay_seconds: float = Field(default=0.0, ge=0)
 
+    qdrant_url: str = "http://127.0.0.1:6333"
+    qdrant_api_key: str = Field(default="", repr=False)
+    qdrant_timeout_seconds: float = Field(default=10.0, gt=0)
+    qdrant_required: bool = False
+    qdrant_tls_verify: bool = True
+    qdrant_tenant_id: str = "mediassist"
+
+    @field_validator("qdrant_url")
+    @classmethod
+    def validate_qdrant_url(cls, value: str) -> str:
+        normalized = value.strip().rstrip("/")
+        if not normalized.startswith(("http://", "https://")):
+            raise ValueError("Qdrant URL must use HTTP or HTTPS.")
+        return normalized
+
+    @field_validator("qdrant_tenant_id")
+    @classmethod
+    def validate_qdrant_tenant_id(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Qdrant tenant identifier is required.")
+        return normalized
+
     @field_validator("gemini_embedding_dimensions")
     @classmethod
     def validate_embedding_dimensions(cls, value: int) -> int:

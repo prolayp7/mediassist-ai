@@ -12,6 +12,7 @@ from app.core.middleware import (
     CorrelationIdMiddleware,
     RequestSizeLimitMiddleware,
 )
+from app.services.qdrant.client import MediAssistQdrantClient
 
 
 configure_logging(settings.app_log_level)
@@ -60,6 +61,13 @@ async def ready() -> JSONResponse:
 
     if not settings.internal_auth_is_configured:
         errors.append("internal_auth")
+
+    if settings.qdrant_required:
+        try:
+            qdrant = MediAssistQdrantClient(settings)
+            qdrant.check_connection()
+        except Exception:
+            errors.append("qdrant")
 
     if settings.app_env == "production" and not settings.production_security_is_valid:
         errors.append("production_security")
