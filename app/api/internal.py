@@ -1,14 +1,27 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+import asyncio
 
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+
+from app.core.config import settings
+from app.schemas.extraction import ExtractionResult
 from app.security.internal_auth import (
     AuthenticatedInternalContext,
+    require_internal_scope,
+)
+from app.security.internal_auth import (
     internal_identity_dependency,
 )
+from app.services.extraction.exceptions import (
+    EncryptedPdfError,
+    ExtractionError,
+)
+from app.services.extraction.extraction_service import ExtractionService
 
 
 router = APIRouter(prefix="/internal/v1")
+extraction_service = ExtractionService(settings)
 
 
 @router.post("/auth-check")
@@ -22,3 +35,96 @@ async def auth_check(
             "scopes": list(identity.scopes),
         },
     }
+
+
+@router.post(
+    "/extraction",
+    response_model=ExtractionResult,
+)
+async def extract_document(
+    document_id: str = Form(...),
+    version_id: str = Form(...),
+    document_format: str = Form(...),
+    file: UploadFile = File(...),
+    identity: AuthenticatedInternalContext = Depends(
+        require_internal_scope("knowledge:file:read")
+    ),
+) -> ExtractionResult:
+    del identity
+
+    try:
+        content = await file.read(
+            settings.extraction_max_file_size_bytes + 1
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "INVALID_DOCUMENT",
+                "message": "The document could not be read.",
+            },
+        ) from exc
+    finally:
+        await file.close()
+
+    if len(content) > settings.extraction_max_file_size_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail={
+                "code": "INPUT_TOO_LARGE",
+                "message": "The document exceeds the configured extraction limit.",
+            },
+        )
+
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                extraction_service.extract,
+                document_id=document_id,
+                version_id=version_id,
+                document_format=document_format,
+                content=content,
+            ),
+            timeout=settings.extraction_processing_timeout_seconds,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "PROCESSING_TIMEOUT",
+                "message": "The document extraction timed out.",
+            },
+        ) from exc
+    except EncryptedPdfError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": exc.code,
+                "message": exc.safe_message,
+            },
+        ) from exc
+    except ExtractionError as exc:
+        status_code = (
+            status.HTTP_415_UNSUPPORTED_MEDIA_TYPE
+            if exc.code == "UNSUPPORTED_FORMAT"
+            else (
+                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
+                if exc.code == "INPUT_TOO_LARGE"
+                else status.HTTP_422_UNPROCESSABLE_ENTITY
+            )
+        )
+        raise HTTPException(
+            status_code=status_code,
+            detail={
+                "code": exc.code,
+                "message": exc.safe_message,
+            },
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "INVALID_DOCUMENT",
+                "message": "The document identifiers are invalid.",
+            },
+        ) from exc

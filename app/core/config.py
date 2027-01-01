@@ -14,10 +14,18 @@ class Settings(BaseSettings):
     app_host: str = "127.0.0.1"
     app_port: int = Field(default=8002, ge=1, le=65535)
     app_request_timeout_seconds: float = Field(default=30.0, gt=0)
-    app_max_request_size_bytes: int = Field(default=1_048_576, gt=0)
+    app_max_request_size_bytes: int = Field(default=26_214_400, gt=0)
     app_log_level: str = "INFO"
     app_temp_storage_directory: str = "/tmp/mediassist-rag"
     app_processing_limits_json: str = '{"max_documents_per_batch":10,"max_concurrent_jobs":1}'
+
+    extraction_max_file_size_bytes: int = Field(default=20_971_520, gt=0)
+    extraction_max_characters: int = Field(default=2_000_000, gt=0)
+    extraction_pdf_page_limit: int = Field(default=500, gt=0)
+    extraction_processing_timeout_seconds: float = Field(default=30.0, gt=0)
+    extraction_allowed_text_encodings: list[str] = Field(
+        default_factory=lambda: ["UTF-8", "UTF-16", "UTF-32"]
+    )
 
     rag_internal_auth_issuer: str = ""
     rag_internal_auth_audience: str = ""

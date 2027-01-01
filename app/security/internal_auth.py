@@ -233,3 +233,17 @@ def require_internal_identity(
 
 
 internal_identity_dependency = Depends(require_internal_identity)
+
+
+def require_internal_scope(required_scope: str):
+    def dependency(
+        identity: AuthenticatedInternalContext = internal_identity_dependency,
+    ) -> AuthenticatedInternalContext:
+        if required_scope not in identity.scopes:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="The internal credential lacks the required scope.",
+            )
+        return identity
+
+    return dependency
