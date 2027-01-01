@@ -38,6 +38,54 @@ class Settings(BaseSettings):
     chunk_tokenizer_version: str = "1"
     chunk_use_embedding_tokenizer: bool = False
 
+    gemini_api_key: str = Field(default="", repr=False)
+    gemini_embedding_model: str = "gemini-embedding-001"
+    gemini_embedding_dimensions: int = Field(default=768, gt=0)
+    gemini_embedding_task_type: str = "RETRIEVAL_DOCUMENT"
+    gemini_embedding_batch_size: int = Field(default=100, gt=0)
+    gemini_embedding_max_input_tokens: int = Field(default=2048, gt=0)
+    gemini_embedding_timeout_seconds: float = Field(default=30.0, gt=0)
+    gemini_embedding_max_retries: int = Field(default=3, ge=0)
+    gemini_embedding_retry_base_seconds: float = Field(default=1.0, gt=0)
+    gemini_embedding_transmission_enabled: bool = False
+
+    @field_validator("gemini_embedding_dimensions")
+    @classmethod
+    def validate_embedding_dimensions(cls, value: int) -> int:
+        if value not in {128, 256, 512, 768, 1536, 3072}:
+            raise ValueError(
+                "Gemini embedding dimensions must be an explicitly supported value."
+            )
+        return value
+
+    @field_validator("gemini_embedding_task_type")
+    @classmethod
+    def validate_embedding_task_type(cls, value: str) -> str:
+        normalized = value.strip().upper()
+        if normalized not in {
+            "RETRIEVAL_DOCUMENT",
+            "RETRIEVAL_QUERY",
+            "SEMANTIC_SIMILARITY",
+            "CLASSIFICATION",
+            "CLUSTERING",
+            "QUESTION_ANSWERING",
+            "FACT_VERIFICATION",
+            "CODE_RETRIEVAL_QUERY",
+        }:
+            raise ValueError("Unsupported Gemini embedding task type.")
+        return normalized
+
+    @property
+    def gemini_embedding_is_configured(self) -> bool:
+        return bool(self.gemini_api_key.strip())
+
+    @property
+    def gemini_embedding_is_enabled(self) -> bool:
+        return (
+            self.gemini_embedding_transmission_enabled
+            and self.gemini_embedding_is_configured
+        )
+
     def validate_chunking_configuration(self) -> None:
         if self.chunk_target_tokens > self.chunk_max_tokens:
             raise ValueError(
