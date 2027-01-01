@@ -49,6 +49,8 @@ class AuthenticatedInternalContext:
     roles: tuple[str, ...]
     permission_version: int
     jti: str
+    operation_id: str
+    context: dict[str, Any]
 
 
 def _reject_duplicate_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -75,6 +77,7 @@ class Ed25519InternalAuthenticator:
                     "The internal authentication key must be Ed25519."
                 )
             self.public_key = loaded
+            self.public_keys["configured"] = loaded
 
         try:
             configured_keys = json.loads(
@@ -171,11 +174,10 @@ class Ed25519InternalAuthenticator:
                 token,
                 verification_key,
                 algorithms=["EdDSA"],
-                audience=self.config.rag_internal_auth_audience,
                 issuer=self.config.rag_internal_auth_issuer,
                 options={
                     "require": sorted(required_claims),
-                    "verify_aud": True,
+                    "verify_aud": False,
                     "verify_iss": True,
                     "verify_exp": True,
                     "verify_iat": True,
@@ -190,6 +192,8 @@ class Ed25519InternalAuthenticator:
                 roles=tuple(claims["roles"]),
                 permission_version=claims["permission_version"],
                 jti=claims["jti"],
+                operation_id=claims["operation_id"],
+                context=claims.get("context", {}),
             )
         except AuthenticationUnavailableError:
             raise
@@ -208,7 +212,7 @@ class Ed25519InternalAuthenticator:
             raise ValueError("Inactive user status.")
 
         sub = claims.get("sub")
-        if not isinstance(sub, str) or not sub.isdigit() or int(sub) <= 0:
+        if not isinstance(sub, str) or sub.strip() == "":
             raise ValueError("Invalid subject.")
 
         jti = claims.get("jti")
@@ -279,6 +283,27 @@ class Ed25519InternalAuthenticator:
         context = claims.get("context")
         if context is not None and not isinstance(context, dict):
             raise ValueError("Invalid operation context.")
+
+        if "knowledge:file:read" in scope:
+            required_context = {
+                "organization_id",
+                "document_id",
+                "document_version_id",
+                "expected_sha256",
+                "expected_length",
+                "correlation_id",
+            }
+            if not required_context.issubset(context or {}):
+                raise ValueError("Incomplete file-read context.")
+
+            if (
+                not isinstance(context["expected_sha256"], str)
+                or len(context["expected_sha256"]) != 64
+                or not isinstance(context["expected_length"], int)
+                or isinstance(context["expected_length"], bool)
+                or context["expected_length"] <= 0
+            ):
+                raise ValueError("Invalid file identity.")
 
 
 authenticator = Ed25519InternalAuthenticator(settings)
