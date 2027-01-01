@@ -129,6 +129,9 @@ class Settings(BaseSettings):
     rag_internal_auth_issuer: str = ""
     rag_internal_auth_audience: str = ""
     rag_internal_auth_public_key: str = ""
+    rag_internal_auth_public_keys_json: str = "[]"
+    rag_internal_auth_clock_skew_seconds: int = Field(default=60, ge=0)
+    rag_internal_auth_replay_enabled: bool = False
 
     model_config = SettingsConfigDict(
         env_file=".env",

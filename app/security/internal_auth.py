@@ -19,6 +19,12 @@ ALLOWED_SCOPES = {
     "knowledge:ingest:status",
     "knowledge:file:read",
 }
+OPERATION_AUDIENCES = {
+    "knowledge:query": "mediassist-ai-rag-query",
+    "knowledge:query:staff": "mediassist-ai-rag-query",
+    "knowledge:ingest:status": "mediassist-ai-rag-status",
+    "knowledge:file:read": "mediassist-ai-rag-file",
+}
 ALLOWED_OPTIONAL_CLAIMS = {
     "job_id",
     "document_id",
@@ -27,6 +33,8 @@ ALLOWED_OPTIONAL_CLAIMS = {
     "promotion_id",
     "event_id",
     "fencing_token",
+    "operation_id",
+    "context",
 }
 
 
@@ -56,6 +64,7 @@ class Ed25519InternalAuthenticator:
     def __init__(self, config: Settings):
         self.config = config
         self.public_key: Ed25519PublicKey | None = None
+        self.public_keys: dict[str, Ed25519PublicKey] = {}
 
         if config.rag_internal_auth_public_key:
             loaded = load_pem_public_key(
@@ -67,8 +76,40 @@ class Ed25519InternalAuthenticator:
                 )
             self.public_key = loaded
 
+        try:
+            configured_keys = json.loads(
+                config.rag_internal_auth_public_keys_json
+            )
+        except json.JSONDecodeError as exc:
+            raise AuthenticationUnavailableError(
+                "Invalid public-key configuration."
+            ) from exc
+
+        if not isinstance(configured_keys, list):
+            raise AuthenticationUnavailableError(
+                "Invalid public-key configuration."
+            )
+
+        for key_config in configured_keys:
+            if not isinstance(key_config, dict):
+                continue
+            kid = str(key_config.get("kid") or "").strip()
+            public_key_pem = str(
+                key_config.get("public_key") or ""
+            ).strip()
+            if not kid or not public_key_pem:
+                continue
+            loaded = load_pem_public_key(
+                public_key_pem.replace("\\n", "\n").encode("utf-8")
+            )
+            if isinstance(loaded, Ed25519PublicKey):
+                self.public_keys[kid] = loaded
+
     def authenticate(self, authorization: str) -> AuthenticatedInternalContext:
-        if not self.config.internal_auth_is_configured or self.public_key is None:
+        if not self.config.internal_auth_is_configured or (
+            self.public_key is None
+            and not self.public_keys
+        ):
             raise AuthenticationUnavailableError(
                 "Internal authentication is not configured."
             )
@@ -90,6 +131,10 @@ class Ed25519InternalAuthenticator:
                 or not header["kid"].strip()
             ):
                 raise ValueError("Invalid protected header.")
+
+            verification_key = self.public_keys.get(header["kid"])
+            if verification_key is None:
+                raise ValueError("Unknown signing key.")
 
             segments = token.split(".")
             if len(segments) != 3:
@@ -124,7 +169,7 @@ class Ed25519InternalAuthenticator:
 
             claims = jwt.decode(
                 token,
-                self.public_key,
+                verification_key,
                 algorithms=["EdDSA"],
                 audience=self.config.rag_internal_auth_audience,
                 issuer=self.config.rag_internal_auth_issuer,
@@ -135,7 +180,7 @@ class Ed25519InternalAuthenticator:
                     "verify_exp": True,
                     "verify_iat": True,
                 },
-                leeway=60,
+                leeway=self.config.rag_internal_auth_clock_skew_seconds,
             )
             self._validate_claims(claims)
 
@@ -194,6 +239,17 @@ class Ed25519InternalAuthenticator:
         ):
             raise ValueError("Invalid scopes.")
 
+        audiences = {
+            OPERATION_AUDIENCES[item]
+            for item in scope
+            if item in OPERATION_AUDIENCES
+        }
+        if len(audiences) != 1:
+            raise ValueError("Inconsistent operation scopes.")
+
+        if claims.get("aud") not in audiences:
+            raise ValueError("Invalid operation audience.")
+
         roles = claims.get("roles")
         if (
             not isinstance(roles, list)
@@ -209,6 +265,20 @@ class Ed25519InternalAuthenticator:
             or permission_version <= 0
         ):
             raise ValueError("Invalid permission version.")
+
+        operation_id = claims.get("operation_id")
+        if (
+            operation_id is not None
+            and (
+                not isinstance(operation_id, str)
+                or len(operation_id) < 8
+            )
+        ):
+            raise ValueError("Invalid operation identifier.")
+
+        context = claims.get("context")
+        if context is not None and not isinstance(context, dict):
+            raise ValueError("Invalid operation context.")
 
 
 authenticator = Ed25519InternalAuthenticator(settings)
