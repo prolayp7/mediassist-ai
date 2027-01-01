@@ -4,6 +4,7 @@ import hashlib
 import math
 import time
 import uuid
+from datetime import datetime, timezone
 
 from qdrant_client.http import models
 
@@ -41,6 +42,12 @@ class VectorIndexingService:
             authorized_collection_name is not None
             and request.collection_name
             != authorized_collection_name
+        ):
+            raise IndexingConfigurationError()
+
+        if (
+            request.embedding_configuration_fingerprint
+            != embedding_run.configuration_fingerprint
         ):
             raise IndexingConfigurationError()
 
@@ -128,23 +135,50 @@ class VectorIndexingService:
         )
 
         return VectorIndexResult(
+            contract_version="5f-p6a-v1",
+            operation_id=request.operation_id,
+            correlation_id=request.correlation_id,
+            organization_id=request.organization_id,
             generation_id=request.generation_id,
             collection_name=request.collection_name,
             document_id=request.document_id,
             document_version_id=request.document_version_id,
-            total_chunks_received=len(points),
-            total_vectors_written=len(verified_ids),
+            expected_content_hash=request.expected_content_hash,
+            expected_chunk_count=len(points),
+            indexed_vector_count=len(verified_ids),
             failed_chunk_count=failed_count,
-            batch_count=len(batches),
             embedding_model=embedding_run.model_identifier,
-            embedding_configuration_fingerprint=(
+            embedding_config_fingerprint=(
                 embedding_run.configuration_fingerprint
             ),
+            chunker_config_fingerprint=(
+                embedding_run.normalized_input.normalizer_name
+            ),
+            vector_config_fingerprint=hashlib.sha256(
+                "|".join([
+                    "google-gemini",
+                    embedding_run.model_identifier,
+                    str(embedding_run.embedding_dimensions),
+                    "COSINE",
+                    embedding_run.configuration_fingerprint,
+                ]).encode("utf-8")
+            ).hexdigest(),
+            qdrant_verification_status=(
+                "verified"
+                if overall_status == "completed"
+                else "failed"
+            ),
+            qdrant_verification_details={
+                "expected_point_count": len(points),
+                "verified_point_count": len(verified_ids),
+                "missing_point_count": len(missing_ids),
+            },
+            overall_status=overall_status,
+            completed_at=datetime.now(timezone.utc).isoformat(),
+            failure_information=failed_chunks,
             indexing_duration_ms=int(
                 (time.monotonic() - started) * 1000
             ),
-            overall_status=overall_status,
-            failure_information=failed_chunks,
         )
 
     def _validate_request(
@@ -161,6 +195,14 @@ class VectorIndexingService:
             or not request.generation_id.strip()
             or not request.collection_name.strip()
             or not request.tenant_id.strip()
+        ):
+            raise IndexingValidationError()
+
+        if (
+            not request.operation_id
+            or not request.correlation_id
+            or len(request.expected_content_hash) != 64
+            or request.expected_byte_length <= 0
         ):
             raise IndexingValidationError()
 
