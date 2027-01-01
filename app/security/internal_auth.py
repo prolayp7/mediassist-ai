@@ -19,6 +19,7 @@ ALLOWED_SCOPES = {
     "knowledge:ingest:status",
     "knowledge:file:read",
     "knowledge:generation:verify",
+    "knowledge:indexing:result",
 }
 OPERATION_AUDIENCES = {
     "knowledge:query": "mediassist-ai-rag-query",
@@ -26,6 +27,7 @@ OPERATION_AUDIENCES = {
     "knowledge:ingest:status": "mediassist-ai-rag-status",
     "knowledge:file:read": "mediassist-ai-rag-file",
     "knowledge:generation:verify": "mediassist-ai-rag-generation",
+    "knowledge:indexing:result": "mediassist-ai-rag-indexing-result",
 }
 ALLOWED_OPTIONAL_CLAIMS = {
     "job_id",
