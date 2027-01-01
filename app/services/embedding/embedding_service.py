@@ -37,3 +37,9 @@ class EmbeddingService:
             config,
             self.provider,
         ).run(chunking_result)
+
+    def embed_chunks(
+        self,
+        chunks: list,
+    ):
+        return self.provider.embed_chunks(chunks)

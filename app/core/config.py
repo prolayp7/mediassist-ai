@@ -133,6 +133,17 @@ class Settings(BaseSettings):
     rag_internal_auth_clock_skew_seconds: int = Field(default=60, ge=0)
     rag_internal_auth_replay_enabled: bool = False
 
+    @field_validator("mediassist_php_base_url")
+    @classmethod
+    def validate_php_base_url(cls, value: str) -> str:
+        normalized = value.strip().rstrip("/")
+        if not normalized.startswith(("http://", "https://")):
+            raise ValueError("PHP base URL must use HTTP or HTTPS.")
+        return normalized
+    mediassist_php_base_url: str = "http://127.0.0.1:8080"
+    mediassist_php_request_timeout_seconds: float = Field(default=30.0, gt=0)
+    mediassist_php_tls_verify: bool = True
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

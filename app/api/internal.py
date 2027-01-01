@@ -133,46 +133,6 @@ async def extract_document(
 
 
 @router.post(
-    "/indexing",
-    response_model=VectorIndexResult,
-)
-async def index_vectors(
-    request: VectorIndexRequest,
-    embedding_run: EmbeddingRunResult,
-    identity: AuthenticatedInternalContext = Depends(
-        require_internal_scope("knowledge:file:read")
-    ),
-) -> VectorIndexResult:
-    del identity
-
-    try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(
-                indexing_service.index,
-                request,
-                embedding_run,
-            ),
-            timeout=settings.app_request_timeout_seconds,
-        )
-    except asyncio.TimeoutError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={
-                "code": "PROCESSING_TIMEOUT",
-                "message": "The vector indexing operation timed out.",
-            },
-        ) from exc
-    except IndexingError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={
-                "code": exc.code,
-                "message": exc.safe_message,
-            },
-        ) from exc
-
-
-@router.post(
     "/ingestion",
     response_model=IngestionResult,
 )

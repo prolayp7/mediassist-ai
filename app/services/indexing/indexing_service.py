@@ -34,13 +34,13 @@ class VectorIndexingService:
         self,
         request: VectorIndexRequest,
         embedding_run: EmbeddingRunResult,
-        authorized_collection_name: str | None = None,
+        authorized_collection_name: str,
     ) -> VectorIndexResult:
         started = time.monotonic()
 
         if (
-            authorized_collection_name is not None
-            and request.collection_name
+            not authorized_collection_name
+            or request.collection_name
             != authorized_collection_name
         ):
             raise IndexingConfigurationError()

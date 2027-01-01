@@ -315,11 +315,12 @@ class Ed25519InternalAuthenticator:
             required_context = {
                 "organization_id",
                 "generation_id",
-                "collection_name",
                 "document_id",
                 "document_version_id",
                 "operation_id",
                 "correlation_id",
+                "expected_sha256",
+                "expected_length",
                 "embedding_config_fingerprint",
                 "chunking_config_fingerprint",
                 "vector_config_fingerprint",
@@ -330,17 +331,61 @@ class Ed25519InternalAuthenticator:
             for field in [
                 "organization_id",
                 "generation_id",
-                "collection_name",
                 "document_id",
                 "document_version_id",
                 "operation_id",
                 "correlation_id",
+                "expected_sha256",
+                "expected_length",
                 "embedding_config_fingerprint",
                 "chunking_config_fingerprint",
                 "vector_config_fingerprint",
             ]:
                 if not isinstance(context[field], str) or not context[field]:
                     raise ValueError("Invalid generation authorization context.")
+
+            if (
+                not isinstance(context["expected_sha256"], str)
+                or len(context["expected_sha256"]) != 64
+                or not isinstance(context["expected_length"], int)
+                or isinstance(context["expected_length"], bool)
+                or context["expected_length"] <= 0
+            ):
+                raise ValueError("Invalid generation authorization file identity.")
+
+        if "knowledge:index:execute" in scope:
+            required_context = {
+                "organization_id",
+                "generation_id",
+                "document_id",
+                "document_version_id",
+                "operation_id",
+                "correlation_id",
+                "expected_sha256",
+                "expected_length",
+                "embedding_config_fingerprint",
+                "chunking_config_fingerprint",
+                "vector_config_fingerprint",
+            }
+            if not required_context.issubset(context or {}):
+                raise ValueError("Incomplete index execution context.")
+
+        if "knowledge:indexing:result" in scope:
+            required_context = {
+                "organization_id",
+                "generation_id",
+                "collection_name",
+                "document_id",
+                "document_version_id",
+                "operation_id",
+                "correlation_id",
+                "expected_sha256",
+                "embedding_config_fingerprint",
+                "chunking_config_fingerprint",
+                "vector_config_fingerprint",
+            }
+            if not required_context.issubset(context or {}):
+                raise ValueError("Incomplete indexing result context.")
 
 
 authenticator = Ed25519InternalAuthenticator(settings)

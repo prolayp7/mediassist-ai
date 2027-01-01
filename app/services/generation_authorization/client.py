@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
+from datetime import datetime, timezone
 
 import httpx
 
@@ -84,6 +85,8 @@ class GenerationAuthorizationClient:
         embedding_config_fingerprint: str,
         chunking_config_fingerprint: str,
         vector_config_fingerprint: str,
+        expected_sha256: str,
+        expected_length: int,
     ) -> None:
         expected = {
             "organization_id": organization_id,
@@ -95,6 +98,8 @@ class GenerationAuthorizationClient:
             "permitted_embedding_config_fingerprint": embedding_config_fingerprint,
             "permitted_chunking_config_fingerprint": chunking_config_fingerprint,
             "permitted_vector_config_fingerprint": vector_config_fingerprint,
+            "expected_sha256": expected_sha256,
+            "expected_length": expected_length,
         }
 
         for field, value in expected.items():
@@ -109,4 +114,19 @@ class GenerationAuthorizationClient:
             raise GenerationAuthorizationError(
                 "AUTHORIZATION_RESPONSE_INVALID",
                 "Generation authorization validity is missing.",
+            )
+        try:
+            expiry = datetime.fromisoformat(expires_at)
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+        except ValueError as exc:
+            raise GenerationAuthorizationError(
+                "AUTHORIZATION_RESPONSE_INVALID",
+                "Generation authorization validity is invalid.",
+            ) from exc
+
+        if expiry <= datetime.now(timezone.utc):
+            raise GenerationAuthorizationError(
+                "AUTHORIZATION_EXPIRED",
+                "Generation authorization has expired.",
             )
