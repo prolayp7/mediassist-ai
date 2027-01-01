@@ -68,3 +68,7 @@ class VectorIndexResult(BaseModel):
     completed_at: str
     failure_information: list[dict[str, Any]]
     indexing_duration_ms: int
+    outbox_event_id: str = ""
+    claim_owner: str = ""
+    fencing_token: int = 0
+    claim_attempt: int = 0

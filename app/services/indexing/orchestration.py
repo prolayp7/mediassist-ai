@@ -263,6 +263,10 @@ class IndexingAuthorizationOrchestrator:
             if hasattr(indexing_result, "completed_at")
             else "",
             "failure_information": indexing_result.failure_information,
+            "outbox_event_id": "",
+            "claim_owner": "",
+            "fencing_token": 0,
+            "claim_attempt": 0,
         }
 
         if not result_payload["completed_at"]:
