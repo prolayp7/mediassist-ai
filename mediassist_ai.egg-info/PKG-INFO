@@ -1,0 +1,9 @@
+Metadata-Version: 2.4
+Name: mediassist-ai
+Version: 0.1.0
+Summary: MediAssist RAG AI service foundation
+Requires-Python: >=3.11
+Requires-Dist: fastapi<1,>=0.115
+Requires-Dist: uvicorn[standard]<1,>=0.30
+Requires-Dist: pydantic-settings<3,>=2.4
+Requires-Dist: PyJWT[crypto]<3,>=2.9

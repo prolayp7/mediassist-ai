@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import jwt
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
+from fastapi import Depends, Header, HTTPException, status
+
+from app.core.config import Settings, settings
+
+
+ALLOWED_SCOPES = {
+    "knowledge:query",
+    "knowledge:query:staff",
+    "knowledge:ingest:status",
+    "knowledge:file:read",
+}
+ALLOWED_OPTIONAL_CLAIMS = {
+    "job_id",
+    "document_id",
+    "document_version_id",
+    "generation_id",
+    "promotion_id",
+    "event_id",
+    "fencing_token",
+}
+
+
+class AuthenticationUnavailableError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class AuthenticatedInternalContext:
+    subject: str
+    scopes: tuple[str, ...]
+    roles: tuple[str, ...]
+    permission_version: int
+    jti: str
+
+
+def _reject_duplicate_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON member.")
+        result[key] = value
+    return result
+
+
+class Ed25519InternalAuthenticator:
+    def __init__(self, config: Settings):
+        self.config = config
+        self.public_key: Ed25519PublicKey | None = None
+
+        if config.rag_internal_auth_public_key:
+            loaded = load_pem_public_key(
+                config.rag_internal_auth_public_key.encode("utf-8")
+            )
+            if not isinstance(loaded, Ed25519PublicKey):
+                raise AuthenticationUnavailableError(
+                    "The internal authentication key must be Ed25519."
+                )
+            self.public_key = loaded
+
+    def authenticate(self, authorization: str) -> AuthenticatedInternalContext:
+        if not self.config.internal_auth_is_configured or self.public_key is None:
+            raise AuthenticationUnavailableError(
+                "Internal authentication is not configured."
+            )
+
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing or invalid internal credentials.",
+            )
+
+        try:
+            header = jwt.get_unverified_header(token)
+            if (
+                set(header) != {"alg", "kid", "typ"}
+                or header.get("alg") != "EdDSA"
+                or header.get("typ") != "JWT"
+                or not isinstance(header.get("kid"), str)
+                or not header["kid"].strip()
+            ):
+                raise ValueError("Invalid protected header.")
+
+            segments = token.split(".")
+            if len(segments) != 3:
+                raise ValueError("Invalid compact token.")
+
+            payload = json.loads(
+                jwt.utils.base64url_decode(segments[1]),
+                object_pairs_hook=_reject_duplicate_json_pairs,
+            )
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid payload.")
+
+            required_claims = {
+                "iss",
+                "aud",
+                "sub",
+                "iat",
+                "exp",
+                "jti",
+                "scope",
+                "roles",
+                "permission_version",
+                "user_status",
+                "token_type",
+            }
+            if not required_claims.issubset(payload):
+                raise ValueError("Missing required claims.")
+
+            unknown_claims = set(payload) - required_claims - ALLOWED_OPTIONAL_CLAIMS
+            if unknown_claims:
+                raise ValueError("Unknown claims.")
+
+            claims = jwt.decode(
+                token,
+                self.public_key,
+                algorithms=["EdDSA"],
+                audience=self.config.rag_internal_auth_audience,
+                issuer=self.config.rag_internal_auth_issuer,
+                options={
+                    "require": sorted(required_claims),
+                    "verify_aud": True,
+                    "verify_iss": True,
+                    "verify_exp": True,
+                    "verify_iat": True,
+                },
+                leeway=60,
+            )
+            self._validate_claims(claims)
+
+            return AuthenticatedInternalContext(
+                subject=claims["sub"],
+                scopes=tuple(claims["scope"]),
+                roles=tuple(claims["roles"]),
+                permission_version=claims["permission_version"],
+                jti=claims["jti"],
+            )
+        except AuthenticationUnavailableError:
+            raise
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing or invalid internal credentials.",
+            ) from exc
+
+    def _validate_claims(self, claims: dict[str, Any]) -> None:
+        if claims.get("token_type") != "knowledge":
+            raise ValueError("Invalid token type.")
+        if claims.get("user_status") != "active":
+            raise ValueError("Inactive user status.")
+
+        sub = claims.get("sub")
+        if not isinstance(sub, str) or not sub.isdigit() or int(sub) <= 0:
+            raise ValueError("Invalid subject.")
+
+        jti = claims.get("jti")
+        if not isinstance(jti, str) or len(jti) < 22:
+            raise ValueError("Invalid token identifier.")
+
+        iat = claims.get("iat")
+        exp = claims.get("exp")
+        if (
+            not isinstance(iat, int)
+            or isinstance(iat, bool)
+            or not isinstance(exp, int)
+            or isinstance(exp, bool)
+            or exp <= iat
+        ):
+            raise ValueError("Invalid token timestamps.")
+
+        if iat > int(time.time()) + 60:
+            raise ValueError("Token issued in the future.")
+
+        scope = claims.get("scope")
+        if (
+            not isinstance(scope, list)
+            or not scope
+            or any(not isinstance(item, str) for item in scope)
+            or len(scope) != len(set(scope))
+            or not set(scope).issubset(ALLOWED_SCOPES)
+        ):
+            raise ValueError("Invalid scopes.")
+
+        roles = claims.get("roles")
+        if (
+            not isinstance(roles, list)
+            or any(not isinstance(item, str) or not item for item in roles)
+            or len(roles) != len(set(roles))
+        ):
+            raise ValueError("Invalid roles.")
+
+        permission_version = claims.get("permission_version")
+        if (
+            not isinstance(permission_version, int)
+            or isinstance(permission_version, bool)
+            or permission_version <= 0
+        ):
+            raise ValueError("Invalid permission version.")
+
+
+authenticator = Ed25519InternalAuthenticator(settings)
+
+
+def require_internal_identity(
+    authorization: str | None = Header(default=None),
+) -> AuthenticatedInternalContext:
+    if not authorization:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid internal credentials.",
+        )
+
+    try:
+        return authenticator.authenticate(authorization)
+    except AuthenticationUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Internal authentication is unavailable.",
+        ) from exc
+
+
+internal_identity_dependency = Depends(require_internal_identity)

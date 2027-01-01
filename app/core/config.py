@@ -1,0 +1,94 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    app_name: str = "MediAssist RAG AI Service"
+    app_env: str = "development"
+    app_host: str = "127.0.0.1"
+    app_port: int = Field(default=8002, ge=1, le=65535)
+    app_request_timeout_seconds: float = Field(default=30.0, gt=0)
+    app_max_request_size_bytes: int = Field(default=1_048_576, gt=0)
+    app_log_level: str = "INFO"
+    app_temp_storage_directory: str = "/tmp/mediassist-rag"
+    app_processing_limits_json: str = '{"max_documents_per_batch":10,"max_concurrent_jobs":1}'
+
+    rag_internal_auth_issuer: str = ""
+    rag_internal_auth_audience: str = ""
+    rag_internal_auth_public_key: str = ""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    @field_validator("app_env")
+    @classmethod
+    def validate_environment(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"development", "test", "staging", "production"}:
+            raise ValueError("Unsupported application environment.")
+        return normalized
+
+    @field_validator("app_log_level")
+    @classmethod
+    def validate_log_level(cls, value: str) -> str:
+        normalized = value.strip().upper()
+        if normalized not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError("Unsupported logging level.")
+        return normalized
+
+    @field_validator("rag_internal_auth_public_key")
+    @classmethod
+    def normalize_public_key(cls, value: str) -> str:
+        return value.strip().replace("\\n", "\n")
+
+    @property
+    def processing_limits(self) -> dict[str, Any]:
+        try:
+            parsed = json.loads(self.app_processing_limits_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Processing limits must be valid JSON.") from exc
+
+        if not isinstance(parsed, dict):
+            raise ValueError("Processing limits must be a JSON object.")
+
+        required = {"max_documents_per_batch", "max_concurrent_jobs"}
+        if not required.issubset(parsed):
+            raise ValueError("Processing limits are incomplete.")
+
+        for name in required:
+            value = parsed[name]
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise ValueError(f"Processing limit {name} must be positive.")
+
+        return parsed
+
+    @property
+    def temporary_directory(self) -> Path:
+        return Path(self.app_temp_storage_directory).expanduser().resolve()
+
+    @property
+    def internal_auth_is_configured(self) -> bool:
+        return bool(
+            self.rag_internal_auth_issuer.strip()
+            and self.rag_internal_auth_audience.strip()
+            and self.rag_internal_auth_public_key.strip()
+        )
+
+    @property
+    def production_security_is_valid(self) -> bool:
+        if self.app_env != "production":
+            return True
+        return self.internal_auth_is_configured
+
+
+settings = Settings()
