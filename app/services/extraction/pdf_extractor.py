@@ -14,7 +14,7 @@ from app.services.extraction.exceptions import (
 
 
 EXTRACTOR_NAME = "pypdf"
-EXTRACTOR_VERSION = "5.x"
+EXTRACTOR_VERSION = "6.x"
 
 
 class PdfExtractor:

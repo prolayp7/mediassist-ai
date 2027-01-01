@@ -30,7 +30,19 @@ class TextExtractor:
         content: bytes,
     ) -> ExtractionResult:
         if not content:
-            raise InvalidDocumentError()
+            return ExtractionResult(
+                document_id=document_id,
+                version_id=version_id,
+                detected_format="txt",
+                extraction_status="empty",
+                extracted_text="",
+                structured_blocks=[],
+                character_count=0,
+                warnings=["EMPTY_DOCUMENT"],
+                ocr_required=False,
+                extractor_name=EXTRACTOR_NAME,
+                extractor_version=EXTRACTOR_VERSION,
+            )
 
         encoding = self._detect_encoding(content)
         try:
@@ -56,18 +68,6 @@ class TextExtractor:
         if len(text) > self.max_characters:
             raise ExtractionLimitError()
 
-        blocks = []
-        for line_number, line in enumerate(text.splitlines(), start=1):
-            if not line.strip():
-                continue
-            blocks.append(
-                ExtractionBlock(
-                    block_type="line",
-                    text=line,
-                    metadata={"line_number": line_number},
-                )
-            )
-
         paragraphs = [
             paragraph.strip()
             for paragraph in text.replace("\r\n", "\n")
@@ -75,17 +75,16 @@ class TextExtractor:
             .split("\n\n")
             if paragraph.strip()
         ]
-        if paragraphs:
-            blocks = [
-                ExtractionBlock(
-                    block_type="paragraph",
-                    text=paragraph,
-                    metadata={
-                        "line_number": text[: text.find(paragraph)].count("\n") + 1
-                    },
-                )
-                for paragraph in paragraphs
-            ]
+        blocks = [
+            ExtractionBlock(
+                block_type="paragraph",
+                text=paragraph,
+                metadata={
+                    "line_number": text[: text.find(paragraph)].count("\n") + 1
+                },
+            )
+            for paragraph in paragraphs
+        ]
 
         return ExtractionResult(
             document_id=document_id,

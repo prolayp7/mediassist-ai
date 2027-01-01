@@ -17,7 +17,7 @@ from app.services.extraction.exceptions import (
 
 
 EXTRACTOR_NAME = "python-docx"
-EXTRACTOR_VERSION = "1.x"
+EXTRACTOR_VERSION = "1.2"
 
 
 class DocxExtractor:
