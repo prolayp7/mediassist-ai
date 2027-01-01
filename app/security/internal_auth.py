@@ -353,6 +353,15 @@ class Ed25519InternalAuthenticator:
             ):
                 raise ValueError("Invalid generation authorization file identity.")
 
+        if "knowledge:ingest:status" in scope:
+            required_context = {
+                "organization_id",
+                "operation_id",
+                "correlation_id",
+            }
+            if not required_context.issubset(context or {}):
+                raise ValueError("Incomplete status context.")
+
         if "knowledge:index:execute" in scope:
             required_context = {
                 "organization_id",
