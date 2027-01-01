@@ -8,6 +8,8 @@ from app.core.config import settings
 from app.schemas.chunking import ChunkingResult
 from app.schemas.extraction import ExtractionResult
 from app.schemas.ingestion import IngestionRequest, IngestionResult
+from app.schemas.embedding import EmbeddingRunResult
+from app.schemas.indexing import VectorIndexRequest, VectorIndexResult
 from app.schemas.normalization import NormalizationResult
 from app.security.internal_auth import (
     AuthenticatedInternalContext,
@@ -27,12 +29,20 @@ from app.services.chunking.chunking_service import ChunkingService
 from app.services.chunking.exceptions import ChunkingError
 from app.services.ingestion.exceptions import IngestionError
 from app.services.ingestion.ingestion_service import IngestionService
+from app.services.indexing.exceptions import IndexingError
+from app.services.indexing.indexing_service import VectorIndexingService
+from app.services.qdrant.client import MediAssistQdrantClient
 
 
 router = APIRouter(prefix="/internal/v1")
 extraction_service = ExtractionService(settings)
 normalization_service = NormalizationService(settings)
 chunking_service = ChunkingService(settings)
+qdrant_client = MediAssistQdrantClient(settings)
+indexing_service = VectorIndexingService(
+    settings,
+    qdrant_client,
+)
 ingestion_service = IngestionService(
     settings,
     extraction_service,
@@ -113,6 +123,46 @@ async def extract_document(
             },
         ) from exc
     except EncryptedPdfError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": exc.code,
+                "message": exc.safe_message,
+            },
+        ) from exc
+
+
+@router.post(
+    "/indexing",
+    response_model=VectorIndexResult,
+)
+async def index_vectors(
+    request: VectorIndexRequest,
+    embedding_run: EmbeddingRunResult,
+    identity: AuthenticatedInternalContext = Depends(
+        require_internal_scope("knowledge:file:read")
+    ),
+) -> VectorIndexResult:
+    del identity
+
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                indexing_service.index,
+                request,
+                embedding_run,
+            ),
+            timeout=settings.app_request_timeout_seconds,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "PROCESSING_TIMEOUT",
+                "message": "The vector indexing operation timed out.",
+            },
+        ) from exc
+    except IndexingError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail={

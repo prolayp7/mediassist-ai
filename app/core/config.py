@@ -59,6 +59,9 @@ class Settings(BaseSettings):
     qdrant_required: bool = False
     qdrant_tls_verify: bool = True
     qdrant_tenant_id: str = "mediassist"
+    qdrant_index_batch_size: int = Field(default=100, gt=0)
+    qdrant_index_max_retries: int = Field(default=3, ge=0)
+    qdrant_index_retry_base_seconds: float = Field(default=1.0, gt=0)
 
     @field_validator("qdrant_url")
     @classmethod

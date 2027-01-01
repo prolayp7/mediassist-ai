@@ -267,6 +267,12 @@ class EmbeddingBatchPipeline:
                     embedding_dimensions=len(vector),
                     task_type=embedding.task_type,
                     configuration_fingerprint=configuration_fingerprint,
+                    source_block_ids=list(chunk.source_block_ids),
+                    page_numbers=list(chunk.page_numbers),
+                    section=chunk.section,
+                    heading_hierarchy=list(chunk.heading_hierarchy),
+                    chunker_name=chunk.chunker_name,
+                    chunker_version=chunk.chunker_version,
                 )
             )
 
