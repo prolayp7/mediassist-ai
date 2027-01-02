@@ -71,6 +71,10 @@ from app.services.indexing.authorization import (
 from app.services.indexing.exceptions import (
     IndexingProviderError,
 )
+from app.services.indexing.execution_lifecycle import (
+    ExecutionLifecycleCallbackClient,
+    ExecutionLifecycleCallbackError,
+)
 from app.services.indexing.indexing_service import VectorIndexingService
 from app.services.indexing.orchestration import (
     IndexingAuthorizationOrchestrator,
@@ -225,6 +229,21 @@ def _has_transport_error(exception: Exception) -> bool:
 def _execution_failure(
     exception: Exception,
 ) -> tuple[int, str, str, str]:
+    if isinstance(exception, ExecutionLifecycleCallbackError):
+        if exception.outcome == "rejected":
+            return (
+                status.HTTP_409_CONFLICT,
+                "LIFECYCLE_CALLBACK_REJECTED",
+                "PHP rejected the execution lifecycle callback.",
+                "authorization_rejected",
+            )
+        return (
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "OUTCOME_UNKNOWN",
+            "The execution lifecycle callback outcome is uncertain.",
+            "outcome_unknown",
+        )
+
     if isinstance(exception, IndexingResultSubmissionError):
         if exception.code == "RESULT_SUBMISSION_AUTHORIZATION_REJECTED":
             return (
@@ -743,20 +762,78 @@ def execute_indexing(
             correlation_id=correlation_id,
         )
 
+    lifecycle_client: ExecutionLifecycleCallbackClient | None = None
+    deadline: ExecutionDeadline | None = None
     try:
+        lifecycle_identity = {
+            "execution_attempt_uuid": (
+                authorized_credentials.execution_attempt_uuid
+            ),
+            "operation_id": operation_id,
+            "correlation_id": correlation_id,
+            "organization_id": request.organization_id,
+            **authorized_credentials.claim_context.model_dump(),
+        }
+        lifecycle_client = ExecutionLifecycleCallbackClient(
+            settings.mediassist_php_base_url,
+            settings.mediassist_php_request_timeout_seconds,
+            settings.mediassist_php_tls_verify,
+            delegated_token=authorized_credentials.tokens[
+                "execution_lifecycle"
+            ],
+            identity=lifecycle_identity,
+        )
         deadline = ExecutionDeadline(
             settings.rag_ai_execution_timeout_seconds,
             settings.mediassist_php_request_timeout_seconds,
             settings.rag_ai_execution_safety_margin_seconds,
+        )
+        lifecycle_client.start(
+            timeout_seconds=deadline.timeout_for_operation(
+                settings.mediassist_php_request_timeout_seconds
+            )
         )
         result = indexing_orchestrator.execute(
             request,
             authorized_credentials,
             settings.temporary_directory,
             deadline,
+            lifecycle_client,
         )
     except Exception as exc:
         status_code, code, message, outcome = _execution_failure(exc)
+        if (
+            lifecycle_client is not None
+            and not isinstance(exc, ExecutionLifecycleCallbackError)
+            and outcome != "outcome_unknown"
+        ):
+            failure_classification = {
+                "AUTHORIZATION_REJECTED": "AUTHORIZATION_REJECTED",
+                "EXECUTION_DEADLINE_EXCEEDED": (
+                    "EXECUTION_DEADLINE_EXCEEDED"
+                ),
+                "RESULT_SUBMISSION_REJECTED": (
+                    "RESULT_SUBMISSION_REJECTED"
+                ),
+            }.get(code, "INDEXING_EXECUTION_FAILED")
+            failure_timeout = None
+            if deadline is not None:
+                try:
+                    failure_timeout = deadline.timeout_for_result_submission(
+                        settings.mediassist_php_request_timeout_seconds
+                    )
+                except ExecutionDeadlineExceeded:
+                    pass
+            if failure_timeout is not None:
+                try:
+                    lifecycle_client.failure(
+                        failure_classification,
+                        timeout_seconds=failure_timeout,
+                    )
+                except ExecutionLifecycleCallbackError as callback_error:
+                    status_code, code, message, outcome = _execution_failure(
+                        callback_error
+                    )
         logger.warning(
             "Index execution did not confirm acceptance",
             extra={

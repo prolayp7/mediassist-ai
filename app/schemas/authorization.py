@@ -39,11 +39,31 @@ class P2ClaimContext(BaseModel):
 class CredentialBundle(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    contract_version: Literal["5f-p6a-v1"]
+    contract_version: Literal["5f-p6e-pre-b-v1"]
     operation_id: str
     correlation_id: str
     claim_context: P2ClaimContext
-    tokens: dict[str, SecretStr] = Field(min_length=4, max_length=4)
+    execution_attempt_uuid: str = Field(
+        strict=True,
+        min_length=36,
+        max_length=36,
+    )
+    tokens: dict[str, SecretStr] = Field(min_length=5, max_length=5)
+
+    @field_validator("execution_attempt_uuid")
+    @classmethod
+    def validate_execution_attempt_uuid(cls, value: str) -> str:
+        try:
+            parsed = UUID(value)
+        except ValueError as exc:
+            raise ValueError(
+                "The execution-attempt identifier is invalid."
+            ) from exc
+        if str(parsed) != value:
+            raise ValueError(
+                "The execution-attempt identifier is invalid."
+            )
+        return value
 
     @field_validator("tokens")
     @classmethod
@@ -56,6 +76,7 @@ class CredentialBundle(BaseModel):
             "generation_verify",
             "file_read",
             "indexing_result",
+            "execution_lifecycle",
         }
         if set(value) != expected or any(
             not token.get_secret_value()

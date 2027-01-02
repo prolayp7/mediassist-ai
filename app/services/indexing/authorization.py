@@ -17,6 +17,7 @@ TOKEN_SCOPES = {
     "generation_verify": "knowledge:generation:verify",
     "file_read": "knowledge:file:read",
     "indexing_result": "knowledge:indexing:result",
+    "execution_lifecycle": "knowledge:indexing:lifecycle",
 }
 
 
@@ -24,6 +25,7 @@ TOKEN_SCOPES = {
 class AuthorizedIndexingCredentials:
     operation_id: str
     correlation_id: str
+    execution_attempt_uuid: str
     tokens: Mapping[str, str] = field(repr=False)
     claim_context: P2ClaimContext
     result_collection_name: str
@@ -38,7 +40,7 @@ def validate_execution_credentials(
 
     if (
         request.contract_version != "5f-p6a-v1"
-        or bundle.contract_version != request.contract_version
+        or bundle.contract_version != "5f-p6e-pre-b-v1"
         or bundle.operation_id != request.operation_id
         or bundle.correlation_id != request.correlation_id
         or set(bundle.tokens) != set(TOKEN_SCOPES)
@@ -46,6 +48,7 @@ def validate_execution_credentials(
         raise ValueError("The operation and credential envelope do not match.")
 
     claim_context = bundle.claim_context
+    execution_attempt_uuid = bundle.execution_attempt_uuid
     claim_values = claim_context.model_dump()
     expected_contexts = {
         "file_read": {
@@ -94,6 +97,13 @@ def validate_execution_credentials(
             "vector_config_fingerprint": (
                 request.vector_config_fingerprint
             ),
+            **claim_values,
+        },
+        "execution_lifecycle": {
+            "organization_id": request.organization_id,
+            "operation_id": request.operation_id,
+            "correlation_id": request.correlation_id,
+            "execution_attempt_uuid": execution_attempt_uuid,
             **claim_values,
         },
     }
@@ -164,6 +174,7 @@ def validate_execution_credentials(
     return AuthorizedIndexingCredentials(
         operation_id=request.operation_id,
         correlation_id=request.correlation_id,
+        execution_attempt_uuid=execution_attempt_uuid,
         tokens=MappingProxyType(verified_tokens),
         claim_context=claim_context,
         result_collection_name=result_collection_name,

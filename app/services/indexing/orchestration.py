@@ -29,6 +29,9 @@ from app.services.indexing.result_submission import (
 from app.services.indexing.authorization import (
     AuthorizedIndexingCredentials,
 )
+from app.services.indexing.execution_lifecycle import (
+    ExecutionLifecycleCallbackClient,
+)
 
 
 class IndexingAuthorizationOrchestrator:
@@ -60,6 +63,7 @@ class IndexingAuthorizationOrchestrator:
         authorized_credentials: AuthorizedIndexingCredentials,
         temporary_directory: Path,
         deadline: ExecutionDeadline | None = None,
+        lifecycle_client: ExecutionLifecycleCallbackClient | None = None,
     ) -> VectorIndexResult:
         if (
             request.contract_version != "5f-p6a-v1"
@@ -68,10 +72,23 @@ class IndexingAuthorizationOrchestrator:
         ):
             raise IndexingConfigurationError()
 
+        def report_progress(sequence: int) -> None:
+            if lifecycle_client is None:
+                return
+            timeout = (
+                deadline.timeout_for_operation(
+                    self.config.mediassist_php_request_timeout_seconds
+                )
+                if deadline is not None
+                else None
+            )
+            lifecycle_client.progress(sequence, timeout_seconds=timeout)
+
         generation_token = authorized_credentials.tokens["generation_verify"]
         file_token = authorized_credentials.tokens["file_read"]
         if deadline is not None:
             deadline.check_work_budget()
+        report_progress(1)
 
         authorization_context = {
             "organization_id": request.organization_id,
@@ -137,6 +154,7 @@ class IndexingAuthorizationOrchestrator:
 
         if deadline is not None:
             deadline.check_work_budget()
+        report_progress(2)
         downloaded_file = self.private_file_client.download(
             delegated_token=file_token,
             organization_id=request.organization_id,
@@ -174,6 +192,7 @@ class IndexingAuthorizationOrchestrator:
 
         if deadline is not None:
             deadline.check_work_budget()
+        report_progress(3)
         document_format = self._detect_format(content)
         ingestion = self.ingestion_service.process(
             document_id=request.document_id,
@@ -184,6 +203,7 @@ class IndexingAuthorizationOrchestrator:
         )
         if deadline is not None:
             deadline.check_work_budget()
+        report_progress(4)
 
         if ingestion.pipeline_status != "completed":
             raise IndexingConfigurationError()
@@ -234,6 +254,7 @@ class IndexingAuthorizationOrchestrator:
         )
         if deadline is not None:
             deadline.check_work_budget()
+        report_progress(5)
 
         vector_request = VectorIndexRequest(
             contract_version="5f-p6a-v1",

@@ -22,6 +22,7 @@ ALLOWED_SCOPES = {
     "knowledge:generation:verify",
     "knowledge:indexing:result",
     "knowledge:index:execute",
+    "knowledge:indexing:lifecycle",
 }
 OPERATION_AUDIENCES = {
     "knowledge:query": "mediassist-ai-rag-query",
@@ -31,6 +32,9 @@ OPERATION_AUDIENCES = {
     "knowledge:generation:verify": "mediassist-ai-rag-generation",
     "knowledge:indexing:result": "mediassist-ai-rag-indexing-result",
     "knowledge:index:execute": "mediassist-ai-rag-index-execute",
+    "knowledge:indexing:lifecycle": (
+        "mediassist-ai-rag-indexing-lifecycle"
+    ),
 }
 ALLOWED_OPTIONAL_CLAIMS = {
     "job_id",
@@ -432,6 +436,46 @@ class Ed25519InternalAuthenticator:
                 )
             ):
                 raise ValueError("Invalid indexing result file identity.")
+            self._validate_claim_context(context)
+
+        if "knowledge:indexing:lifecycle" in scope:
+            required_context = {
+                "organization_id",
+                "operation_id",
+                "correlation_id",
+                "execution_attempt_uuid",
+                "outbox_event_id",
+                "claim_owner",
+                "fencing_token",
+                "claim_attempt",
+            }
+            if set(context or {}) != required_context:
+                raise ValueError(
+                    "Incomplete execution lifecycle context."
+                )
+            if (
+                context["operation_id"] != operation_id
+                or not isinstance(context["execution_attempt_uuid"], str)
+            ):
+                raise ValueError(
+                    "Execution lifecycle identity does not match the token."
+                )
+            try:
+                attempt_uuid = UUID(context["execution_attempt_uuid"])
+            except ValueError as exc:
+                raise ValueError(
+                    "Invalid execution-attempt identifier."
+                ) from exc
+            if str(attempt_uuid) != context["execution_attempt_uuid"]:
+                raise ValueError("Invalid execution-attempt identifier.")
+            self._validate_context_strings(
+                context,
+                required_context
+                - {
+                    "fencing_token",
+                    "claim_attempt",
+                },
+            )
             self._validate_claim_context(context)
 
     @staticmethod
