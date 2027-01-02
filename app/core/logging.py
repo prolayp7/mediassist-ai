@@ -20,6 +20,11 @@ class JsonFormatter(logging.Formatter):
         if correlation_id:
             payload["correlation_id"] = correlation_id
 
+        for field in ("operation_id", "outcome", "error_code"):
+            value = getattr(record, field, None)
+            if value:
+                payload[field] = value
+
         if record.exc_info:
             payload["exception"] = "present"
 

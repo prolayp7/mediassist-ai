@@ -10,6 +10,49 @@ IndexingStatus = Literal[
     "failed",
 ]
 
+IndexExecutionOutcome = Literal[
+    "completed",
+    "failure_accepted",
+]
+
+IndexExecutionErrorOutcome = Literal[
+    "request_rejected",
+    "authorization_rejected",
+    "execution_error",
+    "outcome_unknown",
+]
+
+
+class IndexExecutionResponseData(BaseModel):
+    contract_version: Literal["5f-p6e-a-v1"]
+    outcome: IndexExecutionOutcome
+    operation_id: str
+    correlation_id: str
+    result_status: IndexingStatus
+
+
+class IndexExecutionResponse(BaseModel):
+    success: Literal[True] = True
+    data: IndexExecutionResponseData
+
+
+class IndexExecutionErrorData(BaseModel):
+    contract_version: Literal["5f-p6e-a-v1"] = "5f-p6e-a-v1"
+    outcome: IndexExecutionErrorOutcome
+    operation_id: str | None = None
+    correlation_id: str | None = None
+
+
+class IndexExecutionError(BaseModel):
+    code: str
+    message: str
+
+
+class IndexExecutionErrorResponse(BaseModel):
+    success: Literal[False] = False
+    error: IndexExecutionError
+    data: IndexExecutionErrorData
+
 
 class VectorIndexRequest(BaseModel):
     contract_version: Literal["5f-p6a-v1"]

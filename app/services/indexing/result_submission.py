@@ -55,19 +55,36 @@ class IndexingResultSubmissionClient:
                 )
         except httpx.HTTPError as exc:
             raise IndexingResultSubmissionError(
-                "RESULT_SUBMISSION_UNAVAILABLE",
+                "RESULT_SUBMISSION_OUTCOME_UNKNOWN",
                 "The indexing result endpoint is unavailable.",
             ) from exc
 
         if response.status_code != 200:
+            if response.status_code in {401, 403}:
+                raise IndexingResultSubmissionError(
+                    "RESULT_SUBMISSION_AUTHORIZATION_REJECTED",
+                    "PHP rejected the indexing result authorization.",
+                )
+            if 400 <= response.status_code < 500:
+                raise IndexingResultSubmissionError(
+                    "RESULT_SUBMISSION_REJECTED",
+                    "The indexing result was rejected.",
+                )
             raise IndexingResultSubmissionError(
-                "RESULT_SUBMISSION_FAILED",
-                "The indexing result was rejected.",
+                "RESULT_SUBMISSION_OUTCOME_UNKNOWN",
+                "The indexing result acceptance could not be confirmed.",
             )
 
-        body = response.json()
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise IndexingResultSubmissionError(
+                "RESULT_SUBMISSION_OUTCOME_UNKNOWN",
+                "The indexing result acceptance could not be confirmed.",
+            ) from exc
+
         data = body.get("data") if isinstance(body, dict) else None
-        return (
+        accepted = (
             isinstance(body, dict)
             and body.get("success") is True
             and isinstance(data, dict)
@@ -75,3 +92,9 @@ class IndexingResultSubmissionClient:
             and data.get("operation_id") == payload.operation_id
             and data.get("correlation_id") == correlation_id
         )
+        if not accepted:
+            raise IndexingResultSubmissionError(
+                "RESULT_SUBMISSION_OUTCOME_UNKNOWN",
+                "The indexing result acceptance could not be confirmed.",
+            )
+        return True

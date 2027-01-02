@@ -1,38 +1,85 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import logging
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+import httpx
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    UploadFile,
+    status,
+)
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 
 from app.core.config import settings
+from app.schemas.authorization import IndexExecutionCredentials
 from app.schemas.chunking import ChunkingResult
 from app.schemas.extraction import ExtractionResult
 from app.schemas.ingestion import IngestionRequest, IngestionResult
-from app.schemas.embedding import EmbeddingRunResult
-from app.schemas.indexing import VectorIndexRequest, VectorIndexResult
+from app.schemas.indexing import (
+    IndexExecutionErrorResponse,
+    IndexExecutionResponse,
+)
 from app.schemas.normalization import NormalizationResult
 from app.security.internal_auth import (
+    AuthenticationUnavailableError,
     AuthenticatedInternalContext,
+    OPERATION_AUDIENCES,
+    authenticator,
+    internal_identity_dependency,
     require_internal_scope,
 )
-from app.security.internal_auth import (
-    internal_identity_dependency,
+from app.services.embedding.embedding_service import EmbeddingService
+from app.services.embedding.exceptions import (
+    EmbeddingProviderError,
 )
 from app.services.extraction.exceptions import (
     EncryptedPdfError,
     ExtractionError,
 )
 from app.services.extraction.extraction_service import ExtractionService
+from app.services.file_transfer.private_file_client import (
+    PrivateFileClient,
+    PrivateFileDownloadError,
+)
+from app.services.generation_authorization.client import (
+    GenerationAuthorizationClient,
+    GenerationAuthorizationError,
+)
 from app.services.normalization.exceptions import NormalizationError
 from app.services.normalization.normalization_service import NormalizationService
 from app.services.chunking.chunking_service import ChunkingService
 from app.services.chunking.exceptions import ChunkingError
 from app.services.ingestion.exceptions import IngestionError
 from app.services.ingestion.ingestion_service import IngestionService
-from app.services.indexing.exceptions import IndexingError
+from app.services.indexing.authorization import (
+    validate_execution_credentials,
+)
+from app.services.indexing.exceptions import (
+    IndexingProviderError,
+)
 from app.services.indexing.indexing_service import VectorIndexingService
+from app.services.indexing.orchestration import (
+    IndexingAuthorizationOrchestrator,
+)
+from app.services.indexing.result_submission import (
+    IndexingResultSubmissionError,
+)
 from app.services.qdrant.client import MediAssistQdrantClient
+from app.services.qdrant.exceptions import (
+    QdrantConnectionError,
+)
 
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/internal/v1")
 extraction_service = ExtractionService(settings)
@@ -49,6 +96,216 @@ ingestion_service = IngestionService(
     normalization_service,
     chunking_service,
 )
+generation_authorization_client = GenerationAuthorizationClient(
+    settings.mediassist_php_base_url,
+    settings.mediassist_php_request_timeout_seconds,
+    settings.mediassist_php_tls_verify,
+)
+private_file_client = PrivateFileClient(
+    settings.mediassist_php_base_url,
+    settings.mediassist_php_request_timeout_seconds,
+    settings.extraction_max_file_size_bytes,
+    settings.mediassist_php_tls_verify,
+)
+embedding_service = EmbeddingService.from_gemini_config(settings)
+indexing_orchestrator = IndexingAuthorizationOrchestrator(
+    settings,
+    generation_authorization_client,
+    private_file_client,
+    embedding_service,
+    indexing_service,
+    ingestion_service,
+    settings.mediassist_php_base_url,
+    settings.mediassist_php_request_timeout_seconds,
+    settings.mediassist_php_tls_verify,
+)
+
+
+def _safe_execution_ids(body: object) -> tuple[str | None, str | None]:
+    if not isinstance(body, dict):
+        return None, None
+    operation = body.get("request")
+    if not isinstance(operation, dict):
+        return None, None
+
+    identifiers: list[str | None] = []
+    for field in ("operation_id", "correlation_id"):
+        value = operation.get(field)
+        identifiers.append(
+            value
+            if isinstance(value, str)
+            and value
+            and len(value) <= 128
+            and value.strip() == value
+            else None
+        )
+    return identifiers[0], identifiers[1]
+
+
+def _execution_error_response(
+    *,
+    status_code: int,
+    code: str,
+    message: str,
+    outcome: str,
+    operation_id: str | None,
+    correlation_id: str | None,
+) -> JSONResponse:
+    response = IndexExecutionErrorResponse(
+        error={"code": code, "message": message},
+        data={
+            "outcome": outcome,
+            "operation_id": operation_id,
+            "correlation_id": correlation_id,
+        },
+    )
+    return JSONResponse(
+        status_code=status_code,
+        content=response.model_dump(mode="json"),
+    )
+
+
+class SafeExecutionRoute(APIRoute):
+    def get_route_handler(self):
+        original_handler = super().get_route_handler()
+
+        async def safe_handler(request: Request):
+            try:
+                return await original_handler(request)
+            except RequestValidationError as exc:
+                operation_id, correlation_id = _safe_execution_ids(
+                    exc.body
+                )
+                logger.warning(
+                    "Index execution request rejected",
+                    extra={
+                        "operation_id": operation_id,
+                        "correlation_id": correlation_id,
+                        "outcome": "request_rejected",
+                        "error_code": "INVALID_EXECUTION_REQUEST",
+                    },
+                )
+                return _execution_error_response(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    code="INVALID_EXECUTION_REQUEST",
+                    message="The indexing execution request is invalid.",
+                    outcome="request_rejected",
+                    operation_id=operation_id,
+                    correlation_id=correlation_id,
+                )
+
+        return safe_handler
+
+
+execution_router = APIRouter(route_class=SafeExecutionRoute)
+
+
+def _has_transport_error(exception: Exception) -> bool:
+    current: BaseException | None = exception
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(
+            current,
+            (
+                httpx.HTTPError,
+                TimeoutError,
+                ConnectionError,
+            ),
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _execution_failure(
+    exception: Exception,
+) -> tuple[int, str, str, str]:
+    if isinstance(exception, IndexingResultSubmissionError):
+        if exception.code == "RESULT_SUBMISSION_AUTHORIZATION_REJECTED":
+            return (
+                status.HTTP_403_FORBIDDEN,
+                "AUTHORIZATION_REJECTED",
+                "PHP rejected the indexing result authorization.",
+                "authorization_rejected",
+            )
+        if exception.code == "RESULT_SUBMISSION_REJECTED":
+            return (
+                status.HTTP_502_BAD_GATEWAY,
+                "RESULT_SUBMISSION_REJECTED",
+                "PHP did not accept the indexing result.",
+                "execution_error",
+            )
+        return (
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "OUTCOME_UNKNOWN",
+            "The indexing result acceptance could not be confirmed.",
+            "outcome_unknown",
+        )
+
+    if isinstance(exception, GenerationAuthorizationError):
+        if exception.code == "AUTHORIZATION_UNAVAILABLE":
+            return (
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "OUTCOME_UNKNOWN",
+                "The downstream authorization outcome is uncertain.",
+                "outcome_unknown",
+            )
+        if exception.code in {
+            "AUTHORIZATION_FAILED",
+            "AUTHORIZATION_CONTEXT_MISMATCH",
+            "AUTHORIZATION_EXPIRED",
+        }:
+            return (
+                status.HTTP_403_FORBIDDEN,
+                "AUTHORIZATION_REJECTED",
+                "PHP rejected the generation authorization request.",
+                "authorization_rejected",
+            )
+        return (
+            status.HTTP_502_BAD_GATEWAY,
+            "AUTHORIZATION_RESPONSE_INVALID",
+            "PHP returned an invalid generation authorization response.",
+            "execution_error",
+        )
+
+    if isinstance(exception, PrivateFileDownloadError):
+        if exception.code == "FILE_READ_REJECTED":
+            return (
+                status.HTTP_403_FORBIDDEN,
+                "AUTHORIZATION_REJECTED",
+                "PHP rejected the private-file authorization.",
+                "authorization_rejected",
+            )
+        if exception.code == "FILE_TRANSFER_FAILED":
+            return (
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "OUTCOME_UNKNOWN",
+                "The private-file transfer outcome is uncertain.",
+                "outcome_unknown",
+            )
+
+    if isinstance(
+        exception,
+        (
+            EmbeddingProviderError,
+            IndexingProviderError,
+            QdrantConnectionError,
+        ),
+    ) or _has_transport_error(exception):
+        return (
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "OUTCOME_UNKNOWN",
+            "The indexing outcome is uncertain; retain this operation identity.",
+            "outcome_unknown",
+        )
+
+    return (
+        status.HTTP_502_BAD_GATEWAY,
+        "INDEXING_EXECUTION_FAILED",
+        "The indexing execution failed before acceptance was confirmed.",
+        "execution_error",
+    )
 
 
 @router.post("/auth-check")
@@ -314,3 +571,221 @@ async def normalize_document(
                 "message": exc.safe_message,
             },
         ) from exc
+
+
+@execution_router.post(
+    "/knowledge/indexing/execute",
+    response_model=IndexExecutionResponse,
+    responses={
+        401: {"model": IndexExecutionErrorResponse},
+        403: {"model": IndexExecutionErrorResponse},
+        422: {"model": IndexExecutionErrorResponse},
+        502: {"model": IndexExecutionErrorResponse},
+        503: {"model": IndexExecutionErrorResponse},
+    },
+)
+def execute_indexing(
+    execution: IndexExecutionCredentials,
+    authorization: str | None = Header(default=None),
+) -> IndexExecutionResponse | JSONResponse:
+    request = execution.request
+    operation_id = request.operation_id
+    correlation_id = request.correlation_id
+
+    try:
+        identity = authenticator.authenticate(authorization or "")
+    except AuthenticationUnavailableError:
+        logger.error(
+            "Index execution authentication unavailable",
+            extra={
+                "operation_id": operation_id,
+                "correlation_id": correlation_id,
+                "outcome": "execution_error",
+                "error_code": "AUTHENTICATION_UNAVAILABLE",
+            },
+        )
+        return _execution_error_response(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="AUTHENTICATION_UNAVAILABLE",
+            message="Internal delegated authentication is unavailable.",
+            outcome="execution_error",
+            operation_id=operation_id,
+            correlation_id=correlation_id,
+        )
+    except HTTPException:
+        logger.warning(
+            "Index execution authentication rejected",
+            extra={
+                "operation_id": operation_id,
+                "correlation_id": correlation_id,
+                "outcome": "authorization_rejected",
+                "error_code": "INVALID_INTERNAL_CREDENTIALS",
+            },
+        )
+        return _execution_error_response(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            code="INVALID_INTERNAL_CREDENTIALS",
+            message="Valid delegated execution credentials are required.",
+            outcome="authorization_rejected",
+            operation_id=operation_id,
+            correlation_id=correlation_id,
+        )
+
+    if (
+        identity.scopes != ("knowledge:index:execute",)
+        or identity.audience
+        != OPERATION_AUDIENCES["knowledge:index:execute"]
+        or identity.operation_id != operation_id
+    ):
+        logger.warning(
+            "Index execution authorization rejected",
+            extra={
+                "operation_id": operation_id,
+                "correlation_id": correlation_id,
+                "outcome": "authorization_rejected",
+                "error_code": "EXECUTION_TOKEN_BINDING_REJECTED",
+            },
+        )
+        return _execution_error_response(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="EXECUTION_TOKEN_BINDING_REJECTED",
+            message="The delegated token is not authorized for this operation.",
+            outcome="authorization_rejected",
+            operation_id=operation_id,
+            correlation_id=correlation_id,
+        )
+
+    bearer_token = (authorization or "").partition(" ")[2]
+    bundled_execution_token = (
+        execution.credentials.tokens["index_execute"].get_secret_value()
+    )
+    if not hmac.compare_digest(bearer_token, bundled_execution_token):
+        logger.warning(
+            "Index execution credential binding rejected",
+            extra={
+                "operation_id": operation_id,
+                "correlation_id": correlation_id,
+                "outcome": "authorization_rejected",
+                "error_code": "EXECUTION_TOKEN_BINDING_REJECTED",
+            },
+        )
+        return _execution_error_response(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="EXECUTION_TOKEN_BINDING_REJECTED",
+            message="The request token does not match the credential bundle.",
+            outcome="authorization_rejected",
+            operation_id=operation_id,
+            correlation_id=correlation_id,
+        )
+
+    try:
+        authorized_credentials = validate_execution_credentials(
+            execution,
+            token_authenticator=authenticator,
+        )
+    except AuthenticationUnavailableError:
+        logger.error(
+            "Index execution credential verification unavailable",
+            extra={
+                "operation_id": operation_id,
+                "correlation_id": correlation_id,
+                "outcome": "execution_error",
+                "error_code": "AUTHENTICATION_UNAVAILABLE",
+            },
+        )
+        return _execution_error_response(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="AUTHENTICATION_UNAVAILABLE",
+            message="Internal delegated authentication is unavailable.",
+            outcome="execution_error",
+            operation_id=operation_id,
+            correlation_id=correlation_id,
+        )
+    except HTTPException:
+        logger.warning(
+            "Index execution credential rejected",
+            extra={
+                "operation_id": operation_id,
+                "correlation_id": correlation_id,
+                "outcome": "authorization_rejected",
+                "error_code": "INVALID_DELEGATED_CREDENTIALS",
+            },
+        )
+        return _execution_error_response(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            code="INVALID_DELEGATED_CREDENTIALS",
+            message="The delegated credential bundle is invalid.",
+            outcome="authorization_rejected",
+            operation_id=operation_id,
+            correlation_id=correlation_id,
+        )
+    except ValueError:
+        logger.warning(
+            "Index execution credential binding rejected",
+            extra={
+                "operation_id": operation_id,
+                "correlation_id": correlation_id,
+                "outcome": "authorization_rejected",
+                "error_code": "DELEGATED_CREDENTIAL_BINDING_REJECTED",
+            },
+        )
+        return _execution_error_response(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="DELEGATED_CREDENTIAL_BINDING_REJECTED",
+            message="The delegated credentials do not authorize this operation.",
+            outcome="authorization_rejected",
+            operation_id=operation_id,
+            correlation_id=correlation_id,
+        )
+
+    try:
+        result = indexing_orchestrator.execute(
+            request,
+            authorized_credentials,
+            settings.temporary_directory,
+        )
+    except Exception as exc:
+        status_code, code, message, outcome = _execution_failure(exc)
+        logger.warning(
+            "Index execution did not confirm acceptance",
+            extra={
+                "operation_id": operation_id,
+                "correlation_id": correlation_id,
+                "outcome": outcome,
+                "error_code": code,
+            },
+        )
+        return _execution_error_response(
+            status_code=status_code,
+            code=code,
+            message=message,
+            outcome=outcome,
+            operation_id=operation_id,
+            correlation_id=correlation_id,
+        )
+
+    outcome = (
+        "completed"
+        if result.overall_status == "completed"
+        else "failure_accepted"
+    )
+    logger.info(
+        "Index execution result accepted by PHP",
+        extra={
+            "operation_id": operation_id,
+            "correlation_id": correlation_id,
+            "outcome": outcome,
+        },
+    )
+    return IndexExecutionResponse(
+        data={
+            "contract_version": "5f-p6e-a-v1",
+            "outcome": outcome,
+            "operation_id": operation_id,
+            "correlation_id": correlation_id,
+            "result_status": result.overall_status,
+        },
+    )
+
+
+router.include_router(execution_router)

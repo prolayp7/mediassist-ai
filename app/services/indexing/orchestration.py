@@ -22,6 +22,7 @@ from app.services.indexing.exceptions import IndexingConfigurationError
 from app.services.ingestion.ingestion_service import IngestionService
 from app.services.indexing.indexing_service import VectorIndexingService
 from app.services.indexing.result_submission import (
+    IndexingResultSubmissionError,
     IndexingResultSubmissionClient,
 )
 from app.services.indexing.authorization import (
@@ -243,7 +244,10 @@ class IndexingAuthorizationOrchestrator:
         )
 
         if not submitted:
-            raise IndexingConfigurationError()
+            raise IndexingResultSubmissionError(
+                "RESULT_SUBMISSION_OUTCOME_UNKNOWN",
+                "The indexing result acceptance could not be confirmed.",
+            )
 
         return indexing_result
 
