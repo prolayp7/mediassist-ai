@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
 
 IndexingStatus = Literal[
@@ -68,7 +68,12 @@ class VectorIndexResult(BaseModel):
     completed_at: str
     failure_information: list[dict[str, Any]]
     indexing_duration_ms: int
-    outbox_event_id: str = ""
-    claim_owner: str = ""
-    fencing_token: int = 0
-    claim_attempt: int = 0
+
+
+class IndexingResultSubmissionRequest(VectorIndexResult):
+    model_config = ConfigDict(extra="forbid")
+
+    outbox_event_id: StrictStr = Field(min_length=36, max_length=36)
+    claim_owner: StrictStr = Field(min_length=1, max_length=191)
+    fencing_token: StrictInt = Field(gt=0)
+    claim_attempt: StrictInt = Field(gt=0)

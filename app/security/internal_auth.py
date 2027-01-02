@@ -4,6 +4,7 @@ import json
 import time
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -39,7 +40,6 @@ ALLOWED_OPTIONAL_CLAIMS = {
     "promotion_id",
     "event_id",
     "fencing_token",
-    "operation_id",
     "context",
 }
 
@@ -50,7 +50,9 @@ class AuthenticationUnavailableError(RuntimeError):
 
 @dataclass(frozen=True)
 class AuthenticatedInternalContext:
+    issuer: str
     subject: str
+    audience: str
     scopes: tuple[str, ...]
     roles: tuple[str, ...]
     permission_version: int
@@ -161,6 +163,7 @@ class Ed25519InternalAuthenticator:
                 "aud",
                 "sub",
                 "iat",
+                "nbf",
                 "exp",
                 "jti",
                 "scope",
@@ -168,6 +171,7 @@ class Ed25519InternalAuthenticator:
                 "permission_version",
                 "user_status",
                 "token_type",
+                "operation_id",
             }
             if not required_claims.issubset(payload):
                 raise ValueError("Missing required claims.")
@@ -193,7 +197,9 @@ class Ed25519InternalAuthenticator:
             self._validate_claims(claims)
 
             return AuthenticatedInternalContext(
+                issuer=claims["iss"],
                 subject=claims["sub"],
+                audience=claims["aud"],
                 scopes=tuple(claims["scope"]),
                 roles=tuple(claims["roles"]),
                 permission_version=claims["permission_version"],
@@ -226,13 +232,16 @@ class Ed25519InternalAuthenticator:
             raise ValueError("Invalid token identifier.")
 
         iat = claims.get("iat")
+        nbf = claims.get("nbf")
         exp = claims.get("exp")
         if (
             not isinstance(iat, int)
             or isinstance(iat, bool)
+            or not isinstance(nbf, int)
+            or isinstance(nbf, bool)
             or not isinstance(exp, int)
             or isinstance(exp, bool)
-            or exp <= iat
+            or not iat <= nbf < exp
         ):
             raise ValueError("Invalid token timestamps.")
 
@@ -242,7 +251,7 @@ class Ed25519InternalAuthenticator:
         scope = claims.get("scope")
         if (
             not isinstance(scope, list)
-            or not scope
+            or len(scope) != 1
             or any(not isinstance(item, str) for item in scope)
             or len(scope) != len(set(scope))
             or not set(scope).issubset(ALLOWED_SCOPES)
@@ -278,11 +287,8 @@ class Ed25519InternalAuthenticator:
 
         operation_id = claims.get("operation_id")
         if (
-            operation_id is not None
-            and (
-                not isinstance(operation_id, str)
-                or len(operation_id) < 8
-            )
+            not isinstance(operation_id, str)
+            or len(operation_id) < 8
         ):
             raise ValueError("Invalid operation identifier.")
 
@@ -295,21 +301,30 @@ class Ed25519InternalAuthenticator:
                 "organization_id",
                 "document_id",
                 "document_version_id",
+                "operation_id",
                 "expected_sha256",
                 "expected_length",
                 "correlation_id",
             }
-            if not required_context.issubset(context or {}):
+            if set(context or {}) != required_context:
                 raise ValueError("Incomplete file-read context.")
 
             if (
                 not isinstance(context["expected_sha256"], str)
                 or len(context["expected_sha256"]) != 64
+                or any(
+                    character not in "0123456789abcdef"
+                    for character in context["expected_sha256"]
+                )
                 or not isinstance(context["expected_length"], int)
                 or isinstance(context["expected_length"], bool)
                 or context["expected_length"] <= 0
             ):
                 raise ValueError("Invalid file identity.")
+            self._validate_context_strings(
+                context,
+                required_context - {"expected_length"},
+            )
 
         if "knowledge:generation:verify" in scope:
             required_context = {
@@ -325,28 +340,21 @@ class Ed25519InternalAuthenticator:
                 "chunking_config_fingerprint",
                 "vector_config_fingerprint",
             }
-            if not required_context.issubset(context or {}):
+            if set(context or {}) != required_context:
                 raise ValueError("Incomplete generation authorization context.")
 
-            for field in [
-                "organization_id",
-                "generation_id",
-                "document_id",
-                "document_version_id",
-                "operation_id",
-                "correlation_id",
-                "expected_sha256",
-                "expected_length",
-                "embedding_config_fingerprint",
-                "chunking_config_fingerprint",
-                "vector_config_fingerprint",
-            ]:
-                if not isinstance(context[field], str) or not context[field]:
-                    raise ValueError("Invalid generation authorization context.")
+            self._validate_context_strings(
+                context,
+                required_context - {"expected_length"},
+            )
 
             if (
                 not isinstance(context["expected_sha256"], str)
                 or len(context["expected_sha256"]) != 64
+                or any(
+                    character not in "0123456789abcdef"
+                    for character in context["expected_sha256"]
+                )
                 or not isinstance(context["expected_length"], int)
                 or isinstance(context["expected_length"], bool)
                 or context["expected_length"] <= 0
@@ -359,8 +367,9 @@ class Ed25519InternalAuthenticator:
                 "operation_id",
                 "correlation_id",
             }
-            if not required_context.issubset(context or {}):
+            if set(context or {}) != required_context:
                 raise ValueError("Incomplete status context.")
+            self._validate_context_strings(context, required_context)
 
         if "knowledge:index:execute" in scope:
             required_context = {
@@ -375,9 +384,20 @@ class Ed25519InternalAuthenticator:
                 "embedding_config_fingerprint",
                 "chunking_config_fingerprint",
                 "vector_config_fingerprint",
+                "outbox_event_id",
+                "claim_owner",
+                "fencing_token",
+                "claim_attempt",
             }
-            if not required_context.issubset(context or {}):
+            if set(context or {}) != required_context:
                 raise ValueError("Incomplete index execution context.")
+            self._validate_context_strings(
+                context,
+                required_context
+                - {"expected_length", "fencing_token", "claim_attempt"},
+            )
+            self._validate_file_context(context)
+            self._validate_claim_context(context)
 
         if "knowledge:indexing:result" in scope:
             required_context = {
@@ -390,11 +410,83 @@ class Ed25519InternalAuthenticator:
                 "correlation_id",
                 "expected_sha256",
                 "embedding_config_fingerprint",
-                "chunking_config_fingerprint",
+                "chunker_config_fingerprint",
                 "vector_config_fingerprint",
+                "outbox_event_id",
+                "claim_owner",
+                "fencing_token",
+                "claim_attempt",
             }
-            if not required_context.issubset(context or {}):
+            if set(context or {}) != required_context:
                 raise ValueError("Incomplete indexing result context.")
+            self._validate_context_strings(
+                context,
+                required_context
+                - {"fencing_token", "claim_attempt"},
+            )
+            if (
+                len(context["expected_sha256"]) != 64
+                or any(
+                    character not in "0123456789abcdef"
+                    for character in context["expected_sha256"]
+                )
+            ):
+                raise ValueError("Invalid indexing result file identity.")
+            self._validate_claim_context(context)
+
+    @staticmethod
+    def _validate_context_strings(
+        context: dict[str, Any],
+        fields: set[str],
+    ) -> None:
+        if any(
+            not isinstance(context.get(field), str)
+            or not context[field]
+            for field in fields
+        ):
+            raise ValueError("Invalid operation context.")
+
+    @staticmethod
+    def _validate_file_context(context: dict[str, Any]) -> None:
+        expected_length = context.get("expected_length")
+        expected_hash = context.get("expected_sha256")
+        if (
+            not isinstance(expected_length, int)
+            or isinstance(expected_length, bool)
+            or expected_length <= 0
+            or not isinstance(expected_hash, str)
+            or len(expected_hash) != 64
+            or any(
+                character not in "0123456789abcdef"
+                for character in expected_hash
+            )
+        ):
+            raise ValueError("Invalid index execution file identity.")
+
+    @staticmethod
+    def _validate_claim_context(context: dict[str, Any]) -> None:
+        event_id = context.get("outbox_event_id")
+        claim_owner = context.get("claim_owner")
+        fencing_token = context.get("fencing_token")
+        claim_attempt = context.get("claim_attempt")
+        try:
+            parsed_event_id = UUID(event_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid P2 outbox event identifier.") from exc
+
+        if (
+            str(parsed_event_id) != event_id
+            or not isinstance(claim_owner, str)
+            or not claim_owner
+            or len(claim_owner) > 191
+            or not isinstance(fencing_token, int)
+            or isinstance(fencing_token, bool)
+            or fencing_token < 1
+            or not isinstance(claim_attempt, int)
+            or isinstance(claim_attempt, bool)
+            or claim_attempt < 1
+        ):
+            raise ValueError("Invalid P2 claim context.")
 
 
 authenticator = Ed25519InternalAuthenticator(settings)

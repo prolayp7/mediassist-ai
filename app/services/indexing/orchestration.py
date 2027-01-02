@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any
 
 from app.core.config import Settings
-from app.schemas.authorization import CredentialBundle
+from app.schemas.authorization import P2ClaimContext
 from app.schemas.indexing import (
     IndexingOperationRequest,
     VectorIndexRequest,
@@ -25,7 +24,9 @@ from app.services.indexing.indexing_service import VectorIndexingService
 from app.services.indexing.result_submission import (
     IndexingResultSubmissionClient,
 )
-from app.schemas.indexing import VectorIndexRequest
+from app.services.indexing.authorization import (
+    AuthorizedIndexingCredentials,
+)
 
 
 class IndexingAuthorizationOrchestrator:
@@ -54,17 +55,18 @@ class IndexingAuthorizationOrchestrator:
     def execute(
         self,
         request: IndexingOperationRequest,
-        credentials: CredentialBundle,
+        authorized_credentials: AuthorizedIndexingCredentials,
         temporary_directory: Path,
     ) -> VectorIndexResult:
-        self._validate_credentials(request, credentials)
-
-        execute_token = credentials.tokens["index_execute"]
-        generation_token = credentials.tokens["generation_verify"]
-        file_token = credentials.tokens["file_read"]
-
-        if not execute_token:
+        if (
+            request.contract_version != "5f-p6a-v1"
+            or authorized_credentials.operation_id != request.operation_id
+            or authorized_credentials.correlation_id != request.correlation_id
+        ):
             raise IndexingConfigurationError()
+
+        generation_token = authorized_credentials.tokens["generation_verify"]
+        file_token = authorized_credentials.tokens["file_read"]
 
         authorization_context = {
             "organization_id": request.organization_id,
@@ -94,6 +96,11 @@ class IndexingAuthorizationOrchestrator:
         authorized_collection = str(
             authorization.get("authorized_collection_id") or ""
         )
+        if (
+            authorized_collection
+            != authorized_credentials.result_collection_name
+        ):
+            raise IndexingConfigurationError()
 
         self.generation_authorization_client.validate_authorization(
             authorization,
@@ -225,90 +232,20 @@ class IndexingAuthorizationOrchestrator:
             authorized_collection,
         )
 
-        result_payload = {
-            "contract_version": "5f-p6a-v1",
-            "operation_id": request.operation_id,
-            "correlation_id": request.correlation_id,
-            "organization_id": request.organization_id,
-            "generation_id": request.generation_id,
-            "collection_name": authorized_collection,
-            "document_id": int(request.document_id),
-            "document_version_id": int(request.document_version_id),
-            "expected_content_hash": request.expected_content_hash,
-            "expected_chunk_count": len(ingestion.chunks),
-            "indexed_vector_count": indexing_result.total_vectors_written,
-            "failed_chunk_count": indexing_result.failed_chunk_count,
-            "embedding_model": indexing_result.embedding_model,
-            "embedding_config_fingerprint": (
-                request.embedding_config_fingerprint
-            ),
-            "chunker_config_fingerprint": (
-                request.chunker_config_fingerprint
-            ),
-            "vector_config_fingerprint": (
-                request.vector_config_fingerprint
-            ),
-            "qdrant_verification_status": (
-                "verified"
-                if indexing_result.overall_status == "completed"
-                else "failed"
-            ),
-            "qdrant_verification_details": {
-                "total_vectors_written": (
-                    indexing_result.total_vectors_written
-                ),
-            },
-            "overall_status": indexing_result.overall_status,
-            "completed_at": indexing_result.completed_at
-            if hasattr(indexing_result, "completed_at")
-            else "",
-            "failure_information": indexing_result.failure_information,
-            "outbox_event_id": "",
-            "claim_owner": "",
-            "fencing_token": 0,
-            "claim_attempt": 0,
-        }
-
-        if not result_payload["completed_at"]:
+        if not indexing_result.completed_at:
             raise IndexingConfigurationError()
 
         submitted = self._submit_result(
-            credentials.tokens["indexing_result"],
+            authorized_credentials.tokens["indexing_result"],
             request.correlation_id,
-            result_payload,
+            indexing_result,
+            authorized_credentials.claim_context,
         )
 
         if not submitted:
             raise IndexingConfigurationError()
 
         return indexing_result
-
-    def _validate_credentials(
-        self,
-        request: IndexingOperationRequest,
-        credentials: CredentialBundle,
-    ) -> None:
-        if (
-            credentials.contract_version != "5f-p6a-v1"
-            or credentials.operation_id != request.operation_id
-            or credentials.correlation_id != request.correlation_id
-        ):
-            raise IndexingConfigurationError()
-
-        required = {
-            "index_execute",
-            "generation_verify",
-            "file_read",
-            "indexing_result",
-        }
-        if set(credentials.tokens) != required:
-            raise IndexingConfigurationError()
-
-        if any(
-            not isinstance(token, str) or not token
-            for token in credentials.tokens.values()
-        ):
-            raise IndexingConfigurationError()
 
     def _detect_format(self, content: bytes) -> str:
         if content.startswith(b"%PDF-"):
@@ -323,7 +260,8 @@ class IndexingAuthorizationOrchestrator:
         self,
         delegated_token: str,
         correlation_id: str,
-        payload: dict,
+        payload: VectorIndexResult,
+        claim_context: P2ClaimContext,
     ) -> bool:
         client = IndexingResultSubmissionClient(
             self.result_base_url,
@@ -334,4 +272,5 @@ class IndexingAuthorizationOrchestrator:
             delegated_token=delegated_token,
             correlation_id=correlation_id,
             payload=payload,
+            claim_context=claim_context,
         )

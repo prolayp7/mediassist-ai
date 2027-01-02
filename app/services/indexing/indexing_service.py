@@ -151,18 +151,8 @@ class VectorIndexingService:
             embedding_config_fingerprint=(
                 embedding_run.configuration_fingerprint
             ),
-            chunker_config_fingerprint=(
-                embedding_run.normalized_input.normalizer_name
-            ),
-            vector_config_fingerprint=hashlib.sha256(
-                "|".join([
-                    "google-gemini",
-                    embedding_run.model_identifier,
-                    str(embedding_run.embedding_dimensions),
-                    "COSINE",
-                    embedding_run.configuration_fingerprint,
-                ]).encode("utf-8")
-            ).hexdigest(),
+            chunker_config_fingerprint=request.chunker_config_fingerprint,
+            vector_config_fingerprint=request.vector_config_fingerprint,
             qdrant_verification_status=(
                 "verified"
                 if overall_status == "completed"

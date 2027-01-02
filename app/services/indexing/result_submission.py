@@ -2,6 +2,12 @@ from __future__ import annotations
 
 import httpx
 
+from app.schemas.authorization import P2ClaimContext
+from app.schemas.indexing import (
+    IndexingResultSubmissionRequest,
+    VectorIndexResult,
+)
+
 
 class IndexingResultSubmissionError(Exception):
     def __init__(self, code: str, message: str):
@@ -26,8 +32,13 @@ class IndexingResultSubmissionClient:
         *,
         delegated_token: str,
         correlation_id: str,
-        payload: dict,
+        payload: VectorIndexResult,
+        claim_context: P2ClaimContext,
     ) -> bool:
+        submission = IndexingResultSubmissionRequest(
+            **payload.model_dump(),
+            **claim_context.model_dump(),
+        )
         try:
             with httpx.Client(
                 timeout=self.timeout_seconds,
@@ -40,7 +51,7 @@ class IndexingResultSubmissionClient:
                         "X-Correlation-ID": correlation_id,
                         "Content-Type": "application/json",
                     },
-                    json=payload,
+                    json=submission.model_dump(mode="json"),
                 )
         except httpx.HTTPError as exc:
             raise IndexingResultSubmissionError(
@@ -55,7 +66,12 @@ class IndexingResultSubmissionClient:
             )
 
         body = response.json()
+        data = body.get("data") if isinstance(body, dict) else None
         return (
             isinstance(body, dict)
             and body.get("success") is True
+            and isinstance(data, dict)
+            and data.get("status") in {"accepted", "duplicate"}
+            and data.get("operation_id") == payload.operation_id
+            and data.get("correlation_id") == correlation_id
         )
