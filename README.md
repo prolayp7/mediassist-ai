@@ -16,6 +16,10 @@ operations, and accepted indexing results.
 
 - [System design](#system-design)
 - [Architecture and request flow](#architecture-and-request-flow)
+  - [High-level design (HLD)](#31-high-level-design-hld)
+  - [Low-level design (LLD)](#32-low-level-design-lld)
+  - [Indexing flow](#33-indexing-flow)
+  - [Current boundaries](#34-current-boundaries)
 - [Security](#security)
 - [Project structure](#project-structure)
 - [Requirements and setup](#requirements-and-setup)
@@ -81,7 +85,9 @@ controls have been independently verified.
 
 ## Architecture and request flow
 
-### Service relationship
+### 3.1 High-level design (HLD)
+
+#### Service relationship
 
 ```mermaid
 flowchart LR
@@ -100,7 +106,63 @@ calls do not currently route through the AI service, and the AI service does
 not implement the MCP protocol. This distinction prevents MCP tool
 authentication and AI indexing credentials from being confused.
 
-### Indexing flow
+### 3.2 Low-level design (LLD)
+
+The internal router authenticates delegated credentials before dispatching
+work. The indexing orchestrator coordinates generation authorization,
+attempt-bound callbacks, private-file verification, the typed processing
+pipeline, Qdrant writes, and PHP result acceptance.
+
+```mermaid
+flowchart TB
+    subgraph PHP["MediAssist PHP / CodeIgniter"]
+        PHP_AUTH["Delegated-token issuer<br/>business authorization"]
+        PHP_API["Internal APIs<br/>generation, private file, lifecycle, result"]
+        MYSQL[("MySQL")]
+        PHP_AUTH --> PHP_API
+        PHP_API --> MYSQL
+    end
+
+    subgraph AI["MediAssist AI / FastAPI"]
+        MAIN["app/main.py<br/>health, readiness, middleware"]
+        ROUTER["app/api/internal.py<br/>/internal/v1 routes"]
+        AUTH["app/security/internal_auth.py<br/>Ed25519, scope, audience, claim validation"]
+        ORCH["IndexingAuthorizationOrchestrator"]
+        DEADLINE["ExecutionDeadline"]
+        GEN["GenerationAuthorizationClient"]
+        FILE["PrivateFileClient<br/>hash and length verification"]
+        CALLBACKS["Lifecycle and result callback clients"]
+        PIPE["IngestionPipeline<br/>extract -> normalize -> chunk"]
+        EMBED["EmbeddingService<br/>optional Gemini"]
+        INDEX["VectorIndexingService"]
+        QCLIENT["MediAssistQdrantClient"]
+
+        MAIN --> ROUTER
+        ROUTER --> AUTH
+        ROUTER --> ORCH
+        ORCH --> DEADLINE
+        ORCH --> GEN
+        ORCH --> FILE
+        ORCH --> CALLBACKS
+        ORCH --> PIPE
+        PIPE --> EMBED
+        ORCH --> INDEX
+        INDEX --> QCLIENT
+    end
+
+    GEN --> PHP_API
+    FILE --> PHP_API
+    CALLBACKS --> PHP_API
+    EMBED --> GEMINI["Gemini Embedding API"]
+    QCLIENT --> QDRANT[("Qdrant collection authorized by PHP")]
+```
+
+The API router is composed in `app/main.py`; handlers and shared service
+instances are in `app/api/internal.py`. The `MediAssistQdrantClient` only
+operates on the collection returned by PHP authorization. This diagram is a
+code-level component view, not a deployment or network-security diagram.
+
+### 3.3 Indexing flow
 
 ```mermaid
 sequenceDiagram
@@ -132,7 +194,7 @@ uncertain outcome instead of inventing success. Attempt identity and lifecycle
 callbacks are used to prevent an old attempt's result from being mistaken for
 the current attempt.
 
-### Current boundaries
+### 3.4 Current boundaries
 
 - Python currently writes directly to Qdrant as part of indexing. The PHP
   contract validates and records results, but this code does not establish
@@ -187,39 +249,77 @@ the current attempt.
 
 ```text
 app/
-  api/internal.py                 Internal FastAPI routes and composition
+  main.py                         FastAPI app, middleware, health/readiness
+  api/internal.py                 Internal FastAPI routes and service composition
   core/
     config.py                     Validated environment settings
     execution_deadline.py         Whole-operation and callback budget
     logging.py                    Structured JSON logging
     middleware.py                 Correlation IDs and request-size limits
-  schemas/                        Pydantic API and pipeline contracts
+  schemas/
+    authorization.py              Delegated credentials and claim context
+    chunking.py                   Chunking request/result contracts
+    embedding.py                  Embedding request/result contracts
+    extraction.py                 Extraction request/result contracts
+    indexing.py                   Index execution request/result/error contracts
+    ingestion.py                  Ingestion request/result contracts
+    normalization.py              Normalization request/result contracts
+    qdrant.py                     Qdrant point and payload contracts
   security/internal_auth.py       Ed25519 delegated-token verification
   services/
-    extraction/                   PDF, DOCX, Markdown and text extraction
-    normalization/                Deterministic text cleanup
-    chunking/                     Structure/token-aware chunk creation
-    embedding/                    Gemini provider and embedding batches
-    ingestion/                    Extraction-to-chunk orchestration
-    file_transfer/                Authorized private-file download
-    generation_authorization/     PHP generation authorization client
-    indexing/                     Execution, Qdrant indexing and callbacks
-    qdrant/                       Qdrant client and collection naming
-    status/                       Operation-status client
-tests/                            unittest test modules
-.env.example                      Complete environment-variable template
-pyproject.toml                    Package metadata and dependency ranges
+    extraction/                   PDF, DOCX, Markdown and text adapters/services
+    normalization/                Deterministic text cleanup and stage errors
+    chunking/                     Structure/token-aware chunks and token counting
+    embedding/                    Provider interface, Gemini adapter and batches
+    ingestion/                    Extraction-to-chunk pipeline orchestration
+    file_transfer/                Authorized private-file download and integrity
+    generation_authorization/     PHP generation/collection authorization client
+    indexing/                     Authorization, orchestration, lifecycle, result and Qdrant
+    qdrant/                       Qdrant client, collection naming and errors
+    status/                       PHP operation-status client
+tests/
+  test_indexing_execution_deadline.py       Deadline and external timeout tests
+  test_indexing_lifecycle_callbacks.py      Attempt-bound credential/callback tests
+.env.example                      Environment-variable template with safe placeholders
+pyproject.toml                    Python version, dependencies and build metadata
+.vscode/settings.json             Workspace-specific editor settings
 ```
+
+Every package's `__init__.py` marks a Python package; the modules above hold
+the application behavior. `__pycache__/` contains generated bytecode rather
+than source and is not an application configuration location.
+
+The service modules are organized as follows:
+
+| Location | Responsibility |
+|---|---|
+| `app/main.py`, `app/api/internal.py` | Compose the FastAPI application, register health/readiness and internal routes, and wire shared services. |
+| `app/core/config.py`, `execution_deadline.py`, `logging.py`, `middleware.py` | Validate settings and deadlines; provide structured logging, request limits, and correlation-ID middleware. |
+| `app/schemas/*.py` | Typed request/response and domain contracts for authorization, extraction, normalization, chunking, ingestion, embeddings, indexing, and Qdrant payloads. |
+| `app/security/internal_auth.py` | Verify Ed25519 bearer tokens, key IDs, issuer, scope-specific audience, claims, operation context, and delegated permissions. |
+| `app/services/extraction/*.py` | Extract text from PDF, DOCX, Markdown, and plain-text inputs; enforce extraction constraints. |
+| `app/services/normalization/*.py` | Normalize extracted text and surface typed normalization errors. |
+| `app/services/chunking/*.py` | Count tokens, split content into bounded chunks, and surface chunking errors. |
+| `app/services/embedding/*.py` | Define the embedding provider, Gemini adapter, service, and batch pipeline. |
+| `app/services/ingestion/*.py` | Coordinate extraction, normalization, and chunking into an ingestion result. |
+| `app/services/file_transfer/private_file_client.py` | Download PHP-authorized private files and verify expected integrity metadata. |
+| `app/services/generation_authorization/client.py` | Request PHP authorization for an indexing generation and its collection/configuration. |
+| `app/services/indexing/*.py` | Authorize and orchestrate indexing, execute attempts, report lifecycle events, write vectors, and submit results to PHP. |
+| `app/services/qdrant/*.py` | Create the Qdrant client, derive collection names, and expose typed vector-store errors. |
+| `app/services/status/operation_status_client.py` | Query operation status from the PHP integration. |
+| `tests/test_indexing_execution_deadline.py` | Cover indexing deadlines and timeout boundaries. |
+| `tests/test_indexing_lifecycle_callbacks.py` | Cover attempt-bound lifecycle callback behavior. |
 
 ## Requirements and setup
 
 ### Prerequisites
 
 - Python 3.11 or newer (`pyproject.toml` sets `requires-python = ">=3.11"`).
-- Git and pip.
+- Git, pip, and OpenSSL for local delegated-key setup.
 - For a complete indexing integration: a reachable MediAssist PHP API, valid
   delegated-token public-key configuration, Qdrant, and an approved Gemini
   embedding configuration.
+- Docker is optional for running a disposable/local Qdrant instance.
 
 The project declares dependency ranges in `pyproject.toml`; it currently has
 no committed Python lockfile. Resolve and lock dependencies in the deployment
@@ -227,9 +327,12 @@ process if reproducible builds are required.
 
 ### Local development setup
 
-From the repository root:
+Clone the repository if it is not already checked out, then create the
+environment from the repository root:
 
 ```bash
+git clone https://github.com/prolayp7/mediassist-ai.git
+cd mediassist-ai
 python3 --version
 python3 -m venv .venv
 ```
@@ -262,20 +365,77 @@ into `.env.example` or commit `.env`. The placeholder Ed25519 public key in the
 example is intentionally invalid and must be replaced for authenticated
 internal calls.
 
-For local key setup, generate the PHP signing keypair using the PHP team's
-approved secret-management procedure. For example, OpenSSL can create an
-Ed25519 pair:
+For local development only, create an Ed25519 keypair outside the repositories:
 
 ```bash
-openssl genpkey -algorithm Ed25519 -out php-rag-private.pem
-openssl pkey -in php-rag-private.pem -pubout -out rag-public.pem
-chmod 600 php-rag-private.pem
+mkdir -p ~/.config/mediassist
+chmod 700 ~/.config/mediassist
+umask 077
+openssl genpkey -algorithm Ed25519 \
+  -out ~/.config/mediassist/rag-signing-private.pem
+openssl pkey \
+  -in ~/.config/mediassist/rag-signing-private.pem \
+  -pubout \
+  -out ~/.config/mediassist/rag-signing-public.pem
+chmod 600 ~/.config/mediassist/rag-signing-private.pem
 ```
 
-Keep `php-rag-private.pem` only in the PHP-side secret store; configure the
-public-key PEM in this service's `RAG_INTERNAL_AUTH_PUBLIC_KEY` (or its
-key-ID-based `RAG_INTERNAL_AUTH_PUBLIC_KEYS_JSON` entry). Do not use this
-example to overwrite an existing production key or key-rotation policy.
+For local development, store `rag-signing-private.pem` outside both
+repositories and configure only the PHP process to read it as
+`RAG_DELEGATED_PRIVATE_KEY`. Set the matching `RAG_DELEGATED_KEY_ID` in PHP.
+In production, use secret storage accessible only to the PHP service.
+For a local PHP signing key ID of `configured`, put the public PEM in
+`RAG_INTERNAL_AUTH_PUBLIC_KEY`. For any other `kid`, put that PEM in both
+`RAG_INTERNAL_AUTH_PUBLIC_KEY` and the matching `kid` entry in
+`RAG_INTERNAL_AUTH_PUBLIC_KEYS_JSON`. The single-key setting is registered as
+`configured`; the additional JSON entry maps the same key to PHP's custom
+`kid`. The current readiness/configuration check requires the single-key
+setting to be non-empty even when a custom-key entry is present. For example:
+
+```dotenv
+RAG_INTERNAL_AUTH_PUBLIC_KEY="-----BEGIN PUBLIC KEY-----\n<public-key-body>\n-----END PUBLIC KEY-----"
+RAG_INTERNAL_AUTH_PUBLIC_KEYS_JSON=[{"kid":"local-rag-2026-01","public_key":"-----BEGIN PUBLIC KEY-----\\n<public-key-body>\\n-----END PUBLIC KEY-----"}]
+```
+
+Replace `<public-key-body>` with the generated public key contents and make
+the JSON `kid` exactly match PHP's `RAG_DELEGATED_KEY_ID`. The public key is
+not secret; the private key is. Do not overwrite an existing production key
+or key-rotation policy.
+
+The delegated-token issuer must match PHP's configured issuer. The AI
+service's `RAG_INTERNAL_AUTH_AUDIENCE` is also required configuration; each
+operation token must additionally use the audience mapped to its single
+scope by the AI service's internal-token contract.
+
+The AI service does not use `MCP_INTROSPECTION_SECRET` or
+`MCP_AUDIT_REPORT_SECRET`; those keys belong to the separate MCP/PHP
+integration. Do not copy them into this service's `.env`.
+
+Before starting AI, complete the PHP application's own local setup (including
+its database and delegated-token configuration). In a separate terminal, run
+its CodeIgniter development server, adjusting the path if needed:
+
+```bash
+cd /path/to/mediassist
+php spark serve --host 127.0.0.1 --port 8080
+```
+
+Keep `MEDIASSIST_PHP_BASE_URL=http://127.0.0.1:8080` in the AI `.env` when
+using that address.
+
+For a local Qdrant instance with persistent Docker-managed storage, run this
+in a separate terminal:
+
+```bash
+docker run --rm --name mediassist-ai-qdrant \
+  -p 127.0.0.1:6333:6333 \
+  -v mediassist-ai-qdrant:/qdrant/storage \
+  qdrant/qdrant
+```
+
+The named volume persists after the container stops. This binds Qdrant to
+loopback only; do not publish a development vector store publicly. Set
+`QDRANT_REQUIRED=true` if readiness should check the local Qdrant connection.
 
 ## Configuration
 
