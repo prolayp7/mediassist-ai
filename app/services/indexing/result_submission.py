@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 
 from app.schemas.authorization import P2ClaimContext
@@ -34,17 +36,24 @@ class IndexingResultSubmissionClient:
         correlation_id: str,
         payload: VectorIndexResult,
         claim_context: P2ClaimContext,
+        timeout_seconds: float | None = None,
     ) -> bool:
+        timeout = (
+            self.timeout_seconds
+            if timeout_seconds is None
+            else timeout_seconds
+        )
         submission = IndexingResultSubmissionRequest(
             **payload.model_dump(),
             **claim_context.model_dump(),
         )
-        try:
-            with httpx.Client(
-                timeout=self.timeout_seconds,
+
+        async def send_request() -> httpx.Response:
+            async with httpx.AsyncClient(
+                timeout=timeout,
                 verify=self.verify_tls,
             ) as client:
-                response = client.post(
+                return await client.post(
                     f"{self.base_url}/api/v1/internal/knowledge/indexing/results",
                     headers={
                         "Authorization": f"Bearer {delegated_token}",
@@ -53,7 +62,12 @@ class IndexingResultSubmissionClient:
                     },
                     json=submission.model_dump(mode="json"),
                 )
-        except httpx.HTTPError as exc:
+
+        try:
+            response = asyncio.run(
+                asyncio.wait_for(send_request(), timeout=timeout)
+            )
+        except (httpx.HTTPError, TimeoutError) as exc:
             raise IndexingResultSubmissionError(
                 "RESULT_SUBMISSION_OUTCOME_UNKNOWN",
                 "The indexing result endpoint is unavailable.",

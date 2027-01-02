@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import tempfile
@@ -41,9 +42,15 @@ class PrivateFileClient:
         operation_id: str,
         correlation_id: str,
         temporary_directory: Path,
+        timeout_seconds: float | None = None,
     ) -> Path:
         del organization_id
         del operation_id
+        timeout = (
+            self.timeout_seconds
+            if timeout_seconds is None
+            else timeout_seconds
+        )
 
         temporary_directory.mkdir(parents=True, exist_ok=True)
         descriptor, temporary_name = tempfile.mkstemp(
@@ -61,85 +68,95 @@ class PrivateFileClient:
 
         try:
             with os.fdopen(descriptor, "wb") as handle:
-                digest = hashlib.sha256()
-                actual_length = 0
+                async def download() -> None:
+                    digest = hashlib.sha256()
+                    actual_length = 0
 
-                with httpx.Client(
-                    timeout=self.timeout_seconds,
-                    verify=self.verify_tls,
-                ) as client:
-                    with client.stream(
-                        "GET",
-                        url,
-                        headers={
-                            "Authorization": f"Bearer {delegated_token}",
-                            "X-Correlation-ID": correlation_id,
-                            "Accept": "application/octet-stream",
-                        },
-                    ) as response:
-                        if response.status_code != 200:
-                            raise PrivateFileDownloadError(
-                                "FILE_READ_REJECTED",
-                                "The authorized file request was rejected.",
+                    async with httpx.AsyncClient(
+                        timeout=timeout,
+                        verify=self.verify_tls,
+                    ) as client:
+                        async with client.stream(
+                            "GET",
+                            url,
+                            headers={
+                                "Authorization": f"Bearer {delegated_token}",
+                                "X-Correlation-ID": correlation_id,
+                                "Accept": "application/octet-stream",
+                            },
+                        ) as response:
+                            if response.status_code != 200:
+                                raise PrivateFileDownloadError(
+                                    "FILE_READ_REJECTED",
+                                    "The authorized file request was rejected.",
+                                )
+
+                            response_hash = (
+                                response.headers.get("X-Knowledge-SHA256")
+                                or ""
+                            ).lower()
+                            response_length = response.headers.get(
+                                "X-Knowledge-Length"
                             )
 
-                        response_hash = (
-                            response.headers.get("X-Knowledge-SHA256")
-                            or ""
-                        ).lower()
-                        response_length = response.headers.get(
-                            "X-Knowledge-Length"
+                            if (
+                                len(response_hash) != 64
+                                or response_length is None
+                            ):
+                                raise PrivateFileDownloadError(
+                                    "FILE_METADATA_INVALID",
+                                    "The file transfer metadata is invalid.",
+                                )
+
+                            try:
+                                declared_length = int(response_length)
+                            except ValueError as exc:
+                                raise PrivateFileDownloadError(
+                                    "FILE_METADATA_INVALID",
+                                    "The file transfer metadata is invalid.",
+                                ) from exc
+
+                            if (
+                                declared_length != expected_length
+                                or response_hash != expected_sha256.lower()
+                            ):
+                                raise PrivateFileDownloadError(
+                                    "FILE_IDENTITY_MISMATCH",
+                                    "The file identity does not match.",
+                                )
+
+                            async for chunk in response.aiter_bytes(
+                                64 * 1024
+                            ):
+                                actual_length += len(chunk)
+                                if (
+                                    actual_length
+                                    > self.max_file_size_bytes
+                                ):
+                                    raise PrivateFileDownloadError(
+                                        "FILE_TOO_LARGE",
+                                        "The downloaded file exceeds limits.",
+                                    )
+                                digest.update(chunk)
+                                handle.write(chunk)
+
+                    actual_hash = digest.hexdigest()
+                    if (
+                        actual_length != expected_length
+                        or actual_hash != expected_sha256.lower()
+                        or response_hash != actual_hash
+                    ):
+                        raise PrivateFileDownloadError(
+                            "FILE_VERIFICATION_FAILED",
+                            "The downloaded file could not be verified.",
                         )
 
-                        if (
-                            len(response_hash) != 64
-                            or response_length is None
-                        ):
-                            raise PrivateFileDownloadError(
-                                "FILE_METADATA_INVALID",
-                                "The file transfer metadata is invalid.",
-                            )
+                    handle.flush()
+                    os.fsync(handle.fileno())
 
-                        try:
-                            declared_length = int(response_length)
-                        except ValueError as exc:
-                            raise PrivateFileDownloadError(
-                                "FILE_METADATA_INVALID",
-                                "The file transfer metadata is invalid.",
-                            ) from exc
-
-                        if (
-                            declared_length != expected_length
-                            or response_hash != expected_sha256.lower()
-                        ):
-                            raise PrivateFileDownloadError(
-                                "FILE_IDENTITY_MISMATCH",
-                                "The file identity does not match.",
-                            )
-
-                        for chunk in response.iter_bytes(64 * 1024):
-                            actual_length += len(chunk)
-                            if actual_length > self.max_file_size_bytes:
-                                raise PrivateFileDownloadError(
-                                    "FILE_TOO_LARGE",
-                                    "The downloaded file exceeds limits.",
-                                )
-                            digest.update(chunk)
-                            handle.write(chunk)
-
-                        handle.flush()
-                        os.fsync(handle.fileno())
-
-                actual_hash = digest.hexdigest()
-                if (
-                    actual_length != expected_length
-                    or actual_hash != expected_sha256.lower()
-                    or response_hash != actual_hash
-                ):
-                    raise PrivateFileDownloadError(
-                        "FILE_VERIFICATION_FAILED",
-                        "The downloaded file could not be verified.",
-                    )
+                asyncio.run(
+                    asyncio.wait_for(download(), timeout=timeout)
+                )
 
             return temporary_path
         except PrivateFileDownloadError:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -10,6 +11,10 @@ from google import genai
 from google.genai import types
 
 from app.core.config import Settings
+from app.core.execution_deadline import (
+    ExecutionDeadline,
+    ExecutionDeadlineExceeded,
+)
 from app.schemas.embedding import (
     EmbeddingBatchResult,
     EmbeddingRequestItem,
@@ -37,11 +42,11 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
         ):
             return
 
-        self.client = genai.Client(api_key=config.gemini_api_key)
-
     def embed_batch(
         self,
         items: list[EmbeddingRequestItem],
+        *,
+        deadline: ExecutionDeadline | None = None,
     ) -> EmbeddingBatchResult:
         started = time.monotonic()
 
@@ -67,7 +72,7 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
             if not item.text.strip():
                 raise EmbeddingResponseError()
 
-        response = self._request_with_retry(items)
+        response = self._request_with_retry(items, deadline)
         embeddings = getattr(response, "embeddings", None)
 
         if embeddings is None:
@@ -175,6 +180,7 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
     def _request_with_retry(
         self,
         items: list[EmbeddingRequestItem],
+        deadline: ExecutionDeadline | None = None,
     ) -> Any:
         attempts = 0
         last_error: Exception | None = None
@@ -183,14 +189,14 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
             attempts += 1
 
             try:
-                return self.client.models.embed_content(
-                    model=self.model_identifier,
-                    contents=[item.text for item in items],
-                    config=types.EmbedContentConfig(
-                        task_type=self.task_type,
-                        output_dimensionality=self.dimensions,
-                    ),
-                )
+                timeout_seconds = self.config.gemini_embedding_timeout_seconds
+                if deadline is not None:
+                    timeout_seconds = deadline.timeout_for_operation(
+                        timeout_seconds
+                    )
+                return self._request_once(items, timeout_seconds)
+            except ExecutionDeadlineExceeded:
+                raise
             except Exception as exc:
                 last_error = exc
 
@@ -201,15 +207,56 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
                 if not retryable:
                     break
 
-                time.sleep(
+                retry_delay = (
                     self.config.gemini_embedding_retry_base_seconds
                     * (2 ** (attempts - 1))
                 )
+                if deadline is None:
+                    time.sleep(retry_delay)
+                else:
+                    deadline.sleep_before_retry(retry_delay)
 
         if last_error is not None:
             raise EmbeddingProviderError() from last_error
 
         raise EmbeddingProviderError()
+
+    def _request_once(
+        self,
+        items: list[EmbeddingRequestItem],
+        timeout_seconds: float,
+    ) -> Any:
+        timeout_milliseconds = int(timeout_seconds * 1000)
+        if timeout_milliseconds < 1:
+            raise TimeoutError("Gemini request budget is exhausted.")
+
+        client = genai.Client(
+            api_key=self.config.gemini_api_key,
+            http_options=types.HttpOptions(
+                timeout=timeout_milliseconds,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
+
+        async def request() -> Any:
+            try:
+                return await client.aio.models.embed_content(
+                    model=self.model_identifier,
+                    contents=[item.text for item in items],
+                    config=types.EmbedContentConfig(
+                        task_type=self.task_type,
+                        output_dimensionality=self.dimensions,
+                    ),
+                )
+            finally:
+                try:
+                    await client.aio.aclose()
+                finally:
+                    client.close()
+
+        return asyncio.run(
+            asyncio.wait_for(request(), timeout=timeout_seconds)
+        )
 
     @staticmethod
     def _is_retryable(error: Exception) -> bool:

@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 
 from app.core.config import Settings
+from app.core.execution_deadline import ExecutionDeadline
 from app.schemas.authorization import P2ClaimContext
 from app.schemas.indexing import (
     IndexingOperationRequest,
@@ -58,6 +59,7 @@ class IndexingAuthorizationOrchestrator:
         request: IndexingOperationRequest,
         authorized_credentials: AuthorizedIndexingCredentials,
         temporary_directory: Path,
+        deadline: ExecutionDeadline | None = None,
     ) -> VectorIndexResult:
         if (
             request.contract_version != "5f-p6a-v1"
@@ -68,6 +70,8 @@ class IndexingAuthorizationOrchestrator:
 
         generation_token = authorized_credentials.tokens["generation_verify"]
         file_token = authorized_credentials.tokens["file_read"]
+        if deadline is not None:
+            deadline.check_work_budget()
 
         authorization_context = {
             "organization_id": request.organization_id,
@@ -93,6 +97,13 @@ class IndexingAuthorizationOrchestrator:
             delegated_token=generation_token,
             context=authorization_context,
             correlation_id=request.correlation_id,
+            timeout_seconds=(
+                deadline.timeout_for_operation(
+                    self.config.mediassist_php_request_timeout_seconds
+                )
+                if deadline is not None
+                else None
+            ),
         )
         authorized_collection = str(
             authorization.get("authorized_collection_id") or ""
@@ -124,6 +135,8 @@ class IndexingAuthorizationOrchestrator:
             expected_length=request.expected_byte_length,
         )
 
+        if deadline is not None:
+            deadline.check_work_budget()
         downloaded_file = self.private_file_client.download(
             delegated_token=file_token,
             organization_id=request.organization_id,
@@ -134,12 +147,23 @@ class IndexingAuthorizationOrchestrator:
             operation_id=request.operation_id,
             correlation_id=request.correlation_id,
             temporary_directory=temporary_directory,
+            timeout_seconds=(
+                deadline.timeout_for_operation(
+                    self.config.mediassist_php_request_timeout_seconds
+                )
+                if deadline is not None
+                else None
+            ),
         )
 
         try:
+            if deadline is not None:
+                deadline.check_work_budget()
             content = downloaded_file.read_bytes()
         finally:
             downloaded_file.unlink(missing_ok=True)
+        if deadline is not None:
+            deadline.check_work_budget()
 
         if len(content) != request.expected_byte_length:
             raise IndexingConfigurationError()
@@ -148,6 +172,8 @@ class IndexingAuthorizationOrchestrator:
         if actual_hash != request.expected_content_hash:
             raise IndexingConfigurationError()
 
+        if deadline is not None:
+            deadline.check_work_budget()
         document_format = self._detect_format(content)
         ingestion = self.ingestion_service.process(
             document_id=request.document_id,
@@ -156,6 +182,8 @@ class IndexingAuthorizationOrchestrator:
             content=content,
             pipeline_version="4e-1",
         )
+        if deadline is not None:
+            deadline.check_work_budget()
 
         if ingestion.pipeline_status != "completed":
             raise IndexingConfigurationError()
@@ -202,7 +230,10 @@ class IndexingAuthorizationOrchestrator:
         embedding_run = self.embedding_service.run_batch(
             chunking_result,
             self.config,
+            deadline,
         )
+        if deadline is not None:
+            deadline.check_work_budget()
 
         vector_request = VectorIndexRequest(
             contract_version="5f-p6a-v1",
@@ -231,16 +262,25 @@ class IndexingAuthorizationOrchestrator:
             vector_request,
             embedding_run,
             authorized_collection,
+            deadline,
         )
 
         if not indexing_result.completed_at:
             raise IndexingConfigurationError()
 
+        result_timeout = (
+            deadline.timeout_for_result_submission(
+                self.result_timeout_seconds
+            )
+            if deadline is not None
+            else self.result_timeout_seconds
+        )
         submitted = self._submit_result(
             authorized_credentials.tokens["indexing_result"],
             request.correlation_id,
             indexing_result,
             authorized_credentials.claim_context,
+            result_timeout,
         )
 
         if not submitted:
@@ -266,6 +306,7 @@ class IndexingAuthorizationOrchestrator:
         correlation_id: str,
         payload: VectorIndexResult,
         claim_context: P2ClaimContext,
+        timeout_seconds: float,
     ) -> bool:
         client = IndexingResultSubmissionClient(
             self.result_base_url,
@@ -277,4 +318,5 @@ class IndexingAuthorizationOrchestrator:
             correlation_id=correlation_id,
             payload=payload,
             claim_context=claim_context,
+            timeout_seconds=timeout_seconds,
         )

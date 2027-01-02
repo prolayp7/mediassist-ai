@@ -6,6 +6,7 @@ import math
 import time
 
 from app.core.config import Settings
+from app.core.execution_deadline import ExecutionDeadline
 from app.schemas.chunking import ChunkingResult, DocumentChunk
 from app.schemas.embedding import (
     EmbeddingRequestItem,
@@ -31,6 +32,7 @@ class EmbeddingBatchPipeline:
     def run(
         self,
         chunking_result: ChunkingResult,
+        deadline: ExecutionDeadline | None = None,
     ) -> EmbeddingRunResult:
         started = time.monotonic()
         chunks = chunking_result.chunks
@@ -48,6 +50,8 @@ class EmbeddingBatchPipeline:
         warnings: list[str] = []
 
         for batch_index, batch in enumerate(batches):
+            if deadline is not None:
+                deadline.check_work_budget()
             batch_result = self.provider.embed_batch(
                 [
                     EmbeddingRequestItem(
@@ -63,7 +67,8 @@ class EmbeddingBatchPipeline:
                         },
                     )
                     for chunk in batch
-                ]
+                ],
+                deadline=deadline,
             )
 
             if (
@@ -90,9 +95,12 @@ class EmbeddingBatchPipeline:
                 batch_index + 1 < len(batches)
                 and self.config.embedding_batch_delay_seconds > 0
             ):
-                time.sleep(
-                    self.config.embedding_batch_delay_seconds
-                )
+                if deadline is None:
+                    time.sleep(self.config.embedding_batch_delay_seconds)
+                else:
+                    deadline.sleep_before_retry(
+                        self.config.embedding_batch_delay_seconds
+                    )
 
         all_embeddings.sort(
             key=lambda item: item.chunk_sequence

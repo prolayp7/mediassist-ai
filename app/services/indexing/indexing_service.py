@@ -9,6 +9,10 @@ from datetime import datetime, timezone
 from qdrant_client.http import models
 
 from app.core.config import Settings
+from app.core.execution_deadline import (
+    ExecutionDeadline,
+    ExecutionDeadlineExceeded,
+)
 from app.schemas.embedding import EmbeddingRunResult
 from app.schemas.indexing import VectorIndexRequest, VectorIndexResult
 from app.schemas.qdrant import QdrantCollectionConfig, QdrantPayloadSchema
@@ -35,8 +39,11 @@ class VectorIndexingService:
         request: VectorIndexRequest,
         embedding_run: EmbeddingRunResult,
         authorized_collection_name: str,
+        deadline: ExecutionDeadline | None = None,
     ) -> VectorIndexResult:
         started = time.monotonic()
+        if deadline is not None:
+            deadline.check_work_budget()
 
         if (
             not authorized_collection_name
@@ -65,11 +72,22 @@ class VectorIndexingService:
             ),
         )
 
-        if not self.qdrant.collection_exists(request.collection_name):
+        collection_timeout = self._qdrant_timeout(deadline)
+        if not self.qdrant.collection_exists(
+            request.collection_name,
+            timeout_seconds=collection_timeout,
+        ):
             raise IndexingConfigurationError()
 
-        self.qdrant.verify_compatibility(collection_config)
+        self.qdrant.verify_compatibility(
+            collection_config,
+            timeout_seconds=self._qdrant_timeout(deadline),
+        )
+        if deadline is not None:
+            deadline.check_work_budget()
         points = self._build_points(request, embedding_run)
+        if deadline is not None:
+            deadline.check_work_budget()
         batches = [
             points[index:index + self.config.qdrant_index_batch_size]
             for index in range(
@@ -86,7 +104,10 @@ class VectorIndexingService:
                 self._upsert_with_retry(
                     request.collection_name,
                     batch,
+                    deadline,
                 )
+            except (ExecutionDeadlineExceeded, IndexingProviderError):
+                raise
             except Exception as exc:
                 failed_chunks.extend([
                     {
@@ -108,6 +129,7 @@ class VectorIndexingService:
         verified_ids = self._verify_points(
             request.collection_name,
             expected_ids,
+            deadline,
         )
         missing_ids = expected_ids - verified_ids
 
@@ -280,6 +302,7 @@ class VectorIndexingService:
         self,
         collection_name: str,
         points: list[models.PointStruct],
+        deadline: ExecutionDeadline | None = None,
     ) -> None:
         attempts = 0
         last_error: Exception | None = None
@@ -291,8 +314,11 @@ class VectorIndexingService:
                     collection_name=collection_name,
                     points=points,
                     wait=True,
+                    timeout_seconds=self._qdrant_timeout(deadline),
                 )
                 return
+            except ExecutionDeadlineExceeded:
+                raise
             except Exception as exc:
                 last_error = exc
                 if (
@@ -301,10 +327,14 @@ class VectorIndexingService:
                     or not self._is_retryable(exc)
                 ):
                     break
-                time.sleep(
+                retry_delay = (
                     self.config.qdrant_index_retry_base_seconds
                     * (2 ** (attempts - 1))
                 )
+                if deadline is None:
+                    time.sleep(retry_delay)
+                else:
+                    deadline.sleep_before_retry(retry_delay)
 
         raise IndexingProviderError() from last_error
 
@@ -312,6 +342,7 @@ class VectorIndexingService:
         self,
         collection_name: str,
         expected_ids: set[str],
+        deadline: ExecutionDeadline | None = None,
     ) -> set[str]:
         found: set[str] = set()
         point_ids = sorted(expected_ids)
@@ -330,7 +361,10 @@ class VectorIndexingService:
                     ids=batch,
                     with_payload=True,
                     with_vectors=False,
+                    timeout_seconds=self._qdrant_timeout(deadline),
                 )
+            except ExecutionDeadlineExceeded:
+                raise
             except Exception as exc:
                 raise IndexingProviderError() from exc
 
@@ -341,6 +375,17 @@ class VectorIndexingService:
             )
 
         return found
+
+    def _qdrant_timeout(
+        self,
+        deadline: ExecutionDeadline | None,
+    ) -> float | None:
+        if deadline is None:
+            return None
+        return deadline.timeout_for_operation(
+            self.config.qdrant_timeout_seconds,
+            minimum_timeout_seconds=1.0,
+        )
 
     @staticmethod
     def _deterministic_point_id(

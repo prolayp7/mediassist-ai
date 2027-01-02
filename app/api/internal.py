@@ -21,6 +21,10 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
 from app.core.config import settings
+from app.core.execution_deadline import (
+    ExecutionDeadline,
+    ExecutionDeadlineExceeded,
+)
 from app.schemas.authorization import IndexExecutionCredentials
 from app.schemas.chunking import ChunkingResult
 from app.schemas.extraction import ExtractionResult
@@ -291,6 +295,7 @@ def _execution_failure(
             EmbeddingProviderError,
             IndexingProviderError,
             QdrantConnectionError,
+            ExecutionDeadlineExceeded,
         ),
     ) or _has_transport_error(exception):
         return (
@@ -739,10 +744,16 @@ def execute_indexing(
         )
 
     try:
+        deadline = ExecutionDeadline(
+            settings.rag_ai_execution_timeout_seconds,
+            settings.mediassist_php_request_timeout_seconds,
+            settings.rag_ai_execution_safety_margin_seconds,
+        )
         result = indexing_orchestrator.execute(
             request,
             authorized_credentials,
             settings.temporary_directory,
+            deadline,
         )
     except Exception as exc:
         status_code, code, message, outcome = _execution_failure(exc)

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from qdrant_client import QdrantClient
+import asyncio
+import math
+from collections.abc import Awaitable, Callable
+from typing import TypeVar
+
+from qdrant_client import AsyncQdrantClient, QdrantClient
 from qdrant_client.http import models
 
 from app.core.config import Settings
@@ -11,6 +16,8 @@ from app.services.qdrant.exceptions import (
     QdrantConnectionError,
 )
 from app.services.qdrant.naming import generate_collection_name
+
+T = TypeVar("T")
 
 
 class MediAssistQdrantClient:
@@ -37,8 +44,20 @@ class MediAssistQdrantClient:
         except Exception as exc:
             raise QdrantConnectionError() from exc
 
-    def collection_exists(self, collection_name: str) -> bool:
+    def collection_exists(
+        self,
+        collection_name: str,
+        timeout_seconds: float | None = None,
+    ) -> bool:
         try:
+            if timeout_seconds is not None:
+                return self._run_async_operation(
+                    lambda client, timeout: client.collection_exists(
+                        collection_name,
+                        timeout=timeout,
+                    ),
+                    timeout_seconds,
+                )
             return self.client.collection_exists(collection_name)
         except Exception as exc:
             raise QdrantConnectionError() from exc
@@ -59,11 +78,110 @@ class MediAssistQdrantClient:
     def get_collection_config(
         self,
         collection_name: str,
+        timeout_seconds: float | None = None,
     ) -> models.CollectionInfo:
         try:
+            if timeout_seconds is not None:
+                return self._run_async_operation(
+                    lambda client, timeout: client.get_collection(
+                        collection_name,
+                        timeout=timeout,
+                    ),
+                    timeout_seconds,
+                )
             return self.client.get_collection(collection_name)
         except Exception as exc:
             raise QdrantConnectionError() from exc
+
+    def upsert(
+        self,
+        *,
+        collection_name: str,
+        points: list[models.PointStruct],
+        wait: bool = True,
+        timeout_seconds: float | None = None,
+    ) -> models.UpdateResult:
+        try:
+            if timeout_seconds is not None:
+                return self._run_async_operation(
+                    lambda client, timeout: client.upsert(
+                        collection_name=collection_name,
+                        points=points,
+                        wait=wait,
+                        timeout=timeout,
+                    ),
+                    timeout_seconds,
+                )
+            return self.client.upsert(
+                collection_name=collection_name,
+                points=points,
+                wait=wait,
+            )
+        except Exception as exc:
+            raise QdrantConnectionError() from exc
+
+    def retrieve(
+        self,
+        *,
+        collection_name: str,
+        ids: list[str],
+        with_payload: bool = True,
+        with_vectors: bool = False,
+        timeout_seconds: float | None = None,
+    ) -> list[models.Record]:
+        try:
+            if timeout_seconds is not None:
+                return self._run_async_operation(
+                    lambda client, timeout: client.retrieve(
+                        collection_name=collection_name,
+                        ids=ids,
+                        with_payload=with_payload,
+                        with_vectors=with_vectors,
+                        timeout=timeout,
+                    ),
+                    timeout_seconds,
+                )
+            return self.client.retrieve(
+                collection_name=collection_name,
+                ids=ids,
+                with_payload=with_payload,
+                with_vectors=with_vectors,
+            )
+        except Exception as exc:
+            raise QdrantConnectionError() from exc
+
+    def _run_async_operation(
+        self,
+        operation: Callable[
+            [AsyncQdrantClient, int],
+            Awaitable[T],
+        ],
+        timeout_seconds: float,
+    ) -> T:
+        if not math.isfinite(timeout_seconds) or timeout_seconds < 1:
+            raise QdrantConfigurationError()
+
+        transport_timeout = math.ceil(timeout_seconds)
+        server_timeout = math.floor(timeout_seconds)
+
+        async def execute() -> T:
+            client = AsyncQdrantClient(
+                url=self.url,
+                api_key=self.config.qdrant_api_key or None,
+                timeout=transport_timeout,
+                https=self.url.startswith("https://"),
+                verify=self.config.qdrant_tls_verify,
+                check_compatibility=False,
+            )
+            try:
+                return await asyncio.wait_for(
+                    operation(client, server_timeout),
+                    timeout=timeout_seconds,
+                )
+            finally:
+                await client.close()
+
+        return asyncio.run(execute())
 
     def create_collection(
         self,
@@ -115,10 +233,12 @@ class MediAssistQdrantClient:
     def verify_compatibility(
         self,
         collection_config: QdrantCollectionConfig,
+        timeout_seconds: float | None = None,
     ) -> None:
         try:
             info = self.get_collection_config(
-                collection_config.collection_name
+                collection_config.collection_name,
+                timeout_seconds=timeout_seconds,
             )
             vectors = info.config.params.vectors
             if isinstance(vectors, models.VectorParams):

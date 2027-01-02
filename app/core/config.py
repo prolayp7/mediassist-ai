@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -143,6 +143,21 @@ class Settings(BaseSettings):
     mediassist_php_base_url: str = "http://127.0.0.1:8080"
     mediassist_php_request_timeout_seconds: float = Field(default=30.0, gt=0)
     mediassist_php_tls_verify: bool = True
+    rag_ai_execution_timeout_seconds: float = Field(
+        default=180.0,
+        gt=0,
+        le=180.0,
+    )
+    rag_ai_execution_safety_margin_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=60.0,
+    )
+    rag_ai_request_timeout_seconds: float = Field(
+        default=240.0,
+        gt=0,
+        le=270.0,
+    )
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -150,6 +165,35 @@ class Settings(BaseSettings):
         extra="ignore",
         case_sensitive=False,
     )
+
+    @model_validator(mode="after")
+    def validate_indexing_execution_budget(self) -> "Settings":
+        p2_default_lease_seconds = 300.0
+        if (
+            self.rag_ai_execution_timeout_seconds
+            < self.mediassist_php_request_timeout_seconds
+            + self.rag_ai_execution_safety_margin_seconds
+        ):
+            raise ValueError(
+                "The indexing deadline must reserve the PHP result timeout and safety margin."
+            )
+        if (
+            self.rag_ai_execution_timeout_seconds
+            + self.rag_ai_execution_safety_margin_seconds
+            > self.rag_ai_request_timeout_seconds
+        ):
+            raise ValueError(
+                "The PHP request timeout must cover the indexing deadline and safety margin."
+            )
+        if (
+            self.rag_ai_request_timeout_seconds
+            + self.rag_ai_execution_safety_margin_seconds
+            > p2_default_lease_seconds
+        ):
+            raise ValueError(
+                "The PHP request timeout and safety margin exceed the default P2 lease."
+            )
+        return self
 
     @field_validator("app_env")
     @classmethod

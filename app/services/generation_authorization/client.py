@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from datetime import datetime, timezone
 
@@ -30,13 +31,20 @@ class GenerationAuthorizationClient:
         delegated_token: str,
         context: dict[str, Any],
         correlation_id: str,
+        timeout_seconds: float | None = None,
     ) -> dict:
-        try:
-            with httpx.Client(
-                timeout=self.timeout_seconds,
+        timeout = (
+            self.timeout_seconds
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+
+        async def send_request() -> httpx.Response:
+            async with httpx.AsyncClient(
+                timeout=timeout,
                 verify=self.verify_tls,
             ) as client:
-                response = client.post(
+                return await client.post(
                     f"{self.base_url}/api/v1/internal/knowledge/generations/authorize",
                     headers={
                         "Authorization": f"Bearer {delegated_token}",
@@ -44,7 +52,12 @@ class GenerationAuthorizationClient:
                     },
                     json=context,
                 )
-        except httpx.HTTPError as exc:
+
+        try:
+            response = asyncio.run(
+                asyncio.wait_for(send_request(), timeout=timeout)
+            )
+        except (httpx.HTTPError, TimeoutError) as exc:
             raise GenerationAuthorizationError(
                 "AUTHORIZATION_UNAVAILABLE",
                 "Generation authorization is unavailable.",

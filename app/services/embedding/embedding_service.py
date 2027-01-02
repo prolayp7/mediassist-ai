@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.core.execution_deadline import ExecutionDeadline
 from app.schemas.chunking import ChunkingResult
 from app.schemas.embedding import EmbeddingBatchResult, EmbeddingRunResult
 from app.services.embedding.batch_pipeline import EmbeddingBatchPipeline
@@ -32,11 +33,12 @@ class EmbeddingService:
         self,
         chunking_result: ChunkingResult,
         config,
+        deadline: ExecutionDeadline | None = None,
     ) -> EmbeddingRunResult:
         return EmbeddingBatchPipeline(
             config,
             self.provider,
-        ).run(chunking_result)
+        ).run(chunking_result, deadline)
 
     def embed_chunks(
         self,
